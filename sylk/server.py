@@ -88,7 +88,12 @@ class SylkServer(SIPApplication):
         from sylk.streams import msrp_hostname
         log.info('MSRP hostname (%s): %s' % ('configured' if MSRPConfig.msrp_hostname else 'detected', msrp_hostname))
         log.info('MSRP port for incoming sessions: %s' % (MSRPConfig.port or 'one per session, given by the system (not reachable behind NAT or port forwarding)'))
-        contents = open(settings.tls.certificate, 'rb').read()
+        if settings.tls.certificate is None:
+            # [Server] certificate is not set, or names a file that does not exist (see configuration/settings.py)
+            log.warning('TLS certificate %s not found, SIP over TLS is disabled' % (ServerConfig.certificate or '(not set)'))
+            contents = None
+        else:
+            contents = open(settings.tls.certificate, 'rb').read()
         if (contents):
             try:
                 certificate = X509Certificate(contents) # validate the certificate
