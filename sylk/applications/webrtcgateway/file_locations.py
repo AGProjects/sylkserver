@@ -225,14 +225,18 @@ class FileLocations(object, metaclass=Singleton):
             mtime = os.stat(os.path.join(metadata.path, metadata.filename)).st_mtime
         except OSError:
             mtime = time.time()
-        entry = dict(transfer_id=metadata.transfer_id,
+        # plain str and int: the driver writes a value of any other type into
+        # the CQL unquoted (FileSelector's hash, sha-1:..., became a subtraction)
+        def text(value):
+            return None if value is None else str(value)
+        entry = dict(transfer_id=str(metadata.transfer_id),
                      folder=os.path.relpath(metadata.path, root),
-                     filename=metadata.filename,
-                     sender=metadata.sender.uri,
-                     receiver=metadata.receiver.uri,
-                     size=metadata.filesize,
-                     content_type=metadata.filetype,
-                     hash=metadata.hash,
+                     filename=str(metadata.filename),
+                     sender=text(metadata.sender.uri),
+                     receiver=text(metadata.receiver.uri),
+                     size=None if metadata.filesize is None else int(metadata.filesize),
+                     content_type=text(metadata.filetype),
+                     hash=text(metadata.hash),
                      mtime=mtime)
         self._claim([entry])
 
@@ -282,11 +286,12 @@ class FileLocations(object, metaclass=Singleton):
                 values = dict(filename=entry['filename'],
                               sender=entry['sender'],
                               receiver=entry['receiver'],
-                              size=entry['size'],
                               content_type=entry['content_type'],
-                              hash=entry['hash'],
-                              created_at=datetime.datetime.fromtimestamp(entry['mtime'], datetime.timezone.utc))
-                values = {name: value for name, value in values.items() if value is not None}
+                              hash=entry['hash'])
+                values = {name: str(value) for name, value in values.items() if value is not None}
+                if entry['size'] is not None:
+                    values['size'] = int(entry['size'])
+                values['created_at'] = datetime.datetime.fromtimestamp(entry['mtime'], datetime.timezone.utc)
                 FileTransferLocation.objects(transfer_id=entry['transfer_id'], folder=entry['folder']).ttl(ttl).update(nodes__add={node}, **values)
                 self._claimed.add(entry['folder'])
         except Exception as e:
