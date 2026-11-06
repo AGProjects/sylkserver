@@ -13,6 +13,9 @@ the transfers it stores (see docs/MULTI-NODE-FILE-TRANSFERS.md):
   the table existed, and picks up files copied in from a backup and an IP
   change of the node.
 
+A download of a transfer not on this node's disk asks :meth:`FileLocations.holders`
+which live nodes have it, and is relayed from one of them (see file_proxy.py).
+
 A node is known by [SIP] local_ip, the address it has in the SIP Thor network.
 Only active with SIP Thor enabled and the Cassandra backend.
 """
@@ -24,10 +27,12 @@ import threading
 import time
 
 from application.python.types import Singleton
+from twisted.internet import defer, reactor
 
 from sylk.configuration import SIPConfig, ThorNodeConfig
 
 from .configuration import CassandraConfig, GeneralConfig
+from .errors import StorageError
 from .logger import file_transfers_log
 from .storage import CASSANDRA_MODULES_AVAILABLE, cassandra_error, run_in_cassandra_thread
 
@@ -58,6 +63,48 @@ class FileLocations(object, metaclass=Singleton):
     @property
     def node(self):
         return SIPConfig.local_ip.normalized
+
+    def live_nodes(self):
+        """The IPs of the webrtc_gateway nodes now in the SIP Thor network, this one included."""
+        if not ThorNodeConfig.enabled:
+            return set()
+        from sylk.interfaces.sipthor import ConferenceNode
+        network = getattr(ConferenceNode(), 'networks', {}).get('webrtc_gateway')
+        if network is None:
+            return set()
+        return {node.decode() if isinstance(node, bytes) else node for node in network.nodes}
+
+    def holders(self, transfer_id, folder):
+        """Deferred firing with (nodes, stored_on): the live nodes other than this
+        one to ask for the transfer in folder, and the nodes its location row
+        names, or None when it has no row. Without a row -- a transfer not
+        reconciled yet -- or with Cassandra unavailable, that is every other live
+        node."""
+        deferred = defer.Deferred()
+
+        @run_in_cassandra_thread(deferred=deferred)
+        def lookup():
+            from .models.storage.cassandra import FileTransferLocation
+            stored_on = None
+            for row in FileTransferLocation.objects(transfer_id=transfer_id, folder=folder):
+                stored_on = set(row.nodes or ())
+            reactor.callFromThread(deferred.callback, stored_on)
+
+        def storage_failed(failure):
+            failure.trap(StorageError)
+            file_transfers_log.warning(f'[locations] Could not look up the location of {folder}, asking every node')
+            return None
+
+        def live(stored_on):
+            others = self.live_nodes() - {self.node}
+            if stored_on is None:
+                return sorted(others), None
+            return sorted(stored_on & others), stored_on
+
+        lookup()
+        deferred.addErrback(storage_failed)
+        deferred.addCallback(live)
+        return deferred
 
     @staticmethod
     def _ttl(mtime):

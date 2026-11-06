@@ -46,6 +46,7 @@ from .configuration import (BUILTIN_WEBSERVER, AccountStorageConfig,
                             JanusConfig)
 from .datatypes import FileTransferData
 from .file_locations import FileLocations
+from .file_proxy import proxy_download
 from .factory import SylkWebSocketServerFactory
 from .janus import JanusBackend
 from .location import (LOCATION_CONTENT_TYPE, location_envelope,
@@ -223,7 +224,7 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             token.addCallback(lambda result: self._check_upload_token(request, sender, result))
             token.addCallback(lookup_accounts)
             return token
-        elif method == 'GET':
+        elif method in ('GET', 'HEAD'):
             folder = safe_join(GeneralConfig.file_transfer_dir.normalized, sender[:1], sender, receiver, transfer_id)
             if not folder:
                 raise Forbidden
@@ -231,25 +232,61 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             path = safe_join(folder, filename)
             log_path = os.path.join(sender, receiver, transfer_id, filename)
 
-            if not path or not os.path.exists(path):
-                file_transfers_log.warning('Download failed, file not found: %s' % (log_path))
-                raise NotFound()
-
-            _, file_extension = os.path.splitext(path)
-            render_type = 'inline' if file_extension.lower() in ('.jpg', '.png', '.jpeg', '.gif', '.mov', '.mp4', '.webm') else 'attachment'
-            if render_type == 'inline':
-                mime_type, encoding = mimetypes.guess_type(path)
-                if mime_type:
-                    request.setHeader("Content-Type", mime_type)
-                else:
-                    request.setHeader("Content-Type", "application/octet-stream")
-
-            request.setHeader('Content-Disposition', '%s;filename="%s"' % (render_type, filename))
-            file_size = os.path.getsize(path)
-            file_transfers_log.info('Web %s file download %s (%s)' % (render_type, log_path, FileTransferData.format_file_size(file_size)))
-            return File(path)
+            if path and os.path.exists(path):
+                return self._serve_transfer_file(request, path, filename, log_path)
+            if path and FileLocations().enabled:
+                # with SIP Thor, the file may be on another node
+                return self._relay_transfer_file(request, os.path.relpath(folder, GeneralConfig.file_transfer_dir.normalized), transfer_id, filename, log_path)
+            file_transfers_log.warning('Download failed, file not found: %s' % (log_path))
+            raise NotFound()
         else:
             return 'OK'
+
+    # A file transfer stored on this node, asked for by another node of the SIP
+    # Thor network on behalf of a client (see file_proxy.py). Only answered to
+    # the live webrtc_gateway nodes, and only from the local disk.
+    @app.route('/internal/filetransfer/<string:prefix>/<string:top>/<string:sub>/<string:transfer_id>/<string:filename>', methods=['GET', 'HEAD'])
+    def internal_filetransfer(self, request, prefix, top, sub, transfer_id, filename):
+        file_locations = FileLocations()
+        ip = request.getClientIP()
+        if not file_locations.enabled or ip not in file_locations.live_nodes():
+            file_transfers_log.warning(f'Internal file transfer request from {ip} refused, not a live node')
+            raise Forbidden()
+        path = safe_join(GeneralConfig.file_transfer_dir.normalized, prefix, top, sub, transfer_id, filename)
+        log_path = os.path.join(top, sub, transfer_id, filename)
+        if not path or not os.path.isfile(path):
+            file_transfers_log.debug(f'Internal download for node {ip} failed, file not found: {log_path}')
+            raise NotFound()
+        return self._serve_transfer_file(request, path, filename, log_path, f' for node {ip}')
+
+    def _serve_transfer_file(self, request, path, filename, log_path, via=''):
+        _, file_extension = os.path.splitext(path)
+        render_type = 'inline' if file_extension.lower() in ('.jpg', '.png', '.jpeg', '.gif', '.mov', '.mp4', '.webm') else 'attachment'
+        if render_type == 'inline':
+            mime_type, encoding = mimetypes.guess_type(path)
+            if mime_type:
+                request.setHeader("Content-Type", mime_type)
+            else:
+                request.setHeader("Content-Type", "application/octet-stream")
+
+        request.setHeader('Content-Disposition', '%s;filename="%s"' % (render_type, filename))
+        file_size = os.path.getsize(path)
+        file_transfers_log.info('Web %s file download %s (%s)%s' % (render_type, log_path, FileTransferData.format_file_size(file_size), via))
+        return File(path)
+
+    def _relay_transfer_file(self, request, folder, transfer_id, filename, log_path):
+        def relay(result):
+            nodes, stored_on = result
+            if not nodes:
+                if stored_on:
+                    file_transfers_log.warning(f'Download failed, {log_path} is stored on unreachable node{"s" if len(stored_on) > 1 else ""} {", ".join(sorted(stored_on))}')
+                else:
+                    file_transfers_log.warning('Download failed, file not found: %s' % (log_path))
+                raise NotFound()
+            return proxy_download(request, nodes, folder, filename, log_path)
+        deferred = FileLocations().holders(transfer_id, folder)
+        deferred.addCallback(relay)
+        return deferred
 
     @app.route('/filetransfer/cancel/<string:transfer_id>', methods=['POST', 'GET'])
     def cancel_upload(self, request, transfer_id):

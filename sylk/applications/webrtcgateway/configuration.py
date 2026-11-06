@@ -293,6 +293,11 @@ class GeneralConfig(ConfigSection):
     xcap_url = ConfigSetting(type=URL, value='')
     local_sip_messages = False
     filetransfer_expire_days = 15
+    # With SIP Thor, a file transfer stored on another node is fetched from it
+    # over https://<node ip>:<[WebServer] local_port>. When enabled, the
+    # certificate of that node is verified against [WebServer] hostname with
+    # the system trust store (see file_proxy.py).
+    filetransfer_proxy_verify_tls = False
     # SIP signalling backend for the accounts of WebRTC clients: 'janus' (the
     # Janus SIP plugin) or 'sipsimple' (SylkServer's own SIP stack, with Janus
     # NoSIP for the media). sip_backend_accounts selects a different backend
