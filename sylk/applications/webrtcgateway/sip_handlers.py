@@ -32,6 +32,7 @@ from sylk.web import server
 from . import push
 from .configuration import GeneralConfig
 from .datatypes import FileTransferData
+from .file_locations import FileLocations
 from .location import LOCATION_CONTENT_TYPE, location_envelope
 from .logger import log, file_transfers_log, messaging_log, QUIET_CONTENT_TYPES
 from .metadata import metadata_from_cpim_headers
@@ -850,6 +851,7 @@ class FileTransferHandler(object):
                     file_transfers_log.warning('Could not save metadata %s' % meta_filepath)
 
                 file_transfers_log.info('File transfer finished, saved to %s' % transfer_data.full_path)
+                FileLocations().stored(metadata)
 
                 message_handler = MessageHandler()
                 cpim_payload = transfer_data.cpim_message_payload(metadata)

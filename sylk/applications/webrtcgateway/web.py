@@ -45,6 +45,7 @@ from .configuration import (BUILTIN_WEBSERVER, AccountStorageConfig,
                             CallLinksConfig, CassandraConfig, FileStorageConfig, GeneralConfig,
                             JanusConfig)
 from .datatypes import FileTransferData
+from .file_locations import FileLocations
 from .factory import SylkWebSocketServerFactory
 from .janus import JanusBackend
 from .location import (LOCATION_CONTENT_TYPE, location_envelope,
@@ -348,6 +349,8 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
                 output_file.write(json.dumps(metadata.__data__))
         except (OSError, IOError):
             file_transfers_log.warning('Could not save metadata %s' % meta_filepath)
+
+        FileLocations().stored(metadata)
 
         message_handler = MessageHandler()
         payload = transfer_data.cpim_message_payload(metadata)

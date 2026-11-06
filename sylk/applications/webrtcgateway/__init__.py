@@ -23,6 +23,7 @@ from sylk.session import IllegalStateError
 from .audio_level_udp import AudioLevelUDPClient
 from .configuration import GeneralConfig
 from .datatypes import FileTransferData
+from .file_locations import FileLocations
 from .sip_backends.sipsimple import SIPSimpleBackend, contact_token
 from .sip_handlers import FileTransferHandler, MessageHandler
 from .logger import log, messaging_log, addressbook_log, file_transfers_log, LogCategories, QUIET_CONTENT_TYPES
@@ -145,6 +146,11 @@ class WebRTCGatewayApplication(SylkApplication):
                     file_transfers_log.info(f"[housekeeper] Removing expired file transfer dir {dir}")
 
         file_transfers_log.info(f"[housekeeper] Removed {removed_files} files, {removed_dirs} directories")
+        # claim the transfers on disk in the location table, see file_locations.py
+        try:
+            FileLocations().reconcile()
+        except Exception:
+            file_transfers_log.exception('[locations] Reconcile failed')
         reactor.callLater(3600, self.clean_filetransfers)
 
     def handle_notification(self, notification):

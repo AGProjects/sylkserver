@@ -111,3 +111,20 @@ class CallPolicy(Model):
     account             = columns.Text(partition_key=True)
     reject_anonymous    = columns.Boolean(required=False)
     updated             = columns.BigInt()
+
+
+class FileTransferLocation(Model):
+    # Which webrtcgateway nodes of a SIP Thor network hold the files of a
+    # transfer, see docs/MULTI-NODE-FILE-TRANSFERS.md. Every write sets a TTL
+    # matching the life of the file on disk (see file_locations.py).
+    __table_name__   = 'file_transfer_locations'
+    transfer_id      = columns.Text(partition_key=True)
+    folder           = columns.Text(primary_key=True)     # <H[0]>/<top>/<sub>/<transfer_id>, relative to file_transfer_dir
+    nodes            = columns.Set(columns.Text)          # IPs of the nodes holding a copy
+    filename         = columns.Text()
+    sender           = columns.Text(required=False)
+    receiver         = columns.Text(required=False)
+    size             = columns.BigInt(required=False)
+    content_type     = columns.Text(required=False)
+    hash             = columns.Text(required=False)
+    created_at       = columns.DateTime(required=False)
