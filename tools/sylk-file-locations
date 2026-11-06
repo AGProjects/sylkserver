@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Inspect and repair the file_transfer_locations table: which SIP Thor nodes hold
+the files of each file transfer (see docs/MULTI-NODE-FILE-TRANSFERS.md).
+
+  sylk-file-locations show <transfer_id>
+  sylk-file-locations nodes
+  sylk-file-locations claim [--node IP] [--apply]
+  sylk-file-locations forget-node <IP> [--apply]
+  sylk-file-locations move-node <OLD_IP> <NEW_IP> [--apply]
+
+show         the location rows of one transfer
+nodes        how many transfers, and bytes, each node holds (scans the table)
+claim        add this node (or --node) to the rows of every transfer in this
+             node's file_transfer_dir; run it on the node where files from a
+             backup were copied, so they are served at once instead of after
+             the next hourly reconcile
+forget-node  remove a decommissioned node from every row
+move-node    replace a node by another in every row, for when the whole
+             file_transfer_dir of OLD_IP was copied to NEW_IP; the TTL a row
+             has left is kept
+
+claim, forget-node and move-node are dry runs unless --apply is given.
+"""
+import argparse
+import logging
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from application import log
+from application.process import process
+
+logging.getLogger('cassandra').setLevel(logging.WARNING)
+
+TABLE = 'file_transfer_locations'
+
+
+def fmt_size(size):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if size < 1024:
+            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
+    return f'{size:.1f} TB'
+
+
+class Locations(object):
+    def __init__(self):
+        from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, NoHostAvailable
+        from cassandra.metadata import maybe_escape_name
+        from cassandra.policies import DCAwareRoundRobinPolicy
+        from sylk.applications.webrtcgateway.configuration import CassandraConfig
+        if not CassandraConfig.cluster_contact_points or not CassandraConfig.keyspace:
+            log.warning('Cassandra is not configured (webrtcgateway.ini [Cassandra])')
+            sys.exit(1)
+        profile = ExecutionProfile(load_balancing_policy=DCAwareRoundRobinPolicy(), request_timeout=120)
+        self.cluster = Cluster(CassandraConfig.cluster_contact_points, protocol_version=4, execution_profiles={EXEC_PROFILE_DEFAULT: profile})
+        try:
+            self.session = self.cluster.connect()
+        except NoHostAvailable:
+            log.warning("Can't connect to Cassandra cluster")
+            sys.exit(1)
+        keyspace = CassandraConfig.keyspace
+        metadata = self.cluster.metadata.keyspaces.get(keyspace)
+        if metadata is None or TABLE not in metadata.tables:
+            log.warning(f'Table {keyspace}.{TABLE} does not exist, create it with sylk-create-cassandra-tables')
+            self.close()
+            sys.exit(1)
+        self.table = f'{maybe_escape_name(keyspace)}.{TABLE}'
+        self._prepared = {}
+
+    def close(self):
+        self.cluster.shutdown()
+
+    def prepare(self, cql):
+        if cql not in self._prepared:
+            self._prepared[cql] = self.session.prepare(cql)
+        return self._prepared[cql]
+
+    def rows(self, columns='transfer_id, folder, nodes, size'):
+        from cassandra.query import SimpleStatement
+        return self.session.execute(SimpleStatement(f'SELECT {columns} FROM {self.table}', fetch_size=1000))
+
+    def show(self, transfer_id):
+        rows = list(self.session.execute(self.prepare(f'SELECT folder, nodes, filename, size, sender, receiver, content_type, hash, created_at, TTL(filename) AS ttl FROM {self.table} WHERE transfer_id = ?'), [transfer_id]))
+        if not rows:
+            print(f'No location for transfer {transfer_id}')
+            return
+        for row in rows:
+            print(f'{row.folder}/{row.filename}')
+            print(f'  nodes:    {", ".join(sorted(row.nodes or ())) or "none"}')
+            print(f'  size:     {fmt_size(row.size or 0)}, {row.content_type or "unknown type"}')
+            print(f'  from/to:  {row.sender or "?"} -> {row.receiver or "?"}')
+            print(f'  stored:   {row.created_at} UTC, row expires in {(row.ttl or 0) // 86400} days')
+            if row.hash:
+                print(f'  hash:     {row.hash}')
+
+    def nodes(self):
+        usage = {}
+        count = 0
+        for row in self.rows():
+            count += 1
+            for node in row.nodes or ('(none)',):
+                files, size = usage.get(node, (0, 0))
+                usage[node] = (files + 1, size + (row.size or 0))
+        print(f'{count} transfers')
+        for node, (files, size) in sorted(usage.items()):
+            print(f'  {node:<40} {files:>8} transfers  {fmt_size(size):>10}')
+
+    def claim(self, node, apply):
+        from sylk.applications.webrtcgateway.configuration import GeneralConfig
+        from sylk.applications.webrtcgateway.file_locations import FileLocations
+        import datetime
+        root = GeneralConfig.file_transfer_dir.normalized
+        claimed = skipped = 0
+        for folder in FileLocations._transfer_folders(root):
+            entry = FileLocations._entry(root, folder)
+            if entry is None:
+                continue
+            ttl = FileLocations._ttl(entry['mtime'])
+            if ttl <= 0:
+                skipped += 1
+                continue
+            claimed += 1
+            if not apply:
+                continue
+            values = {name: entry[name] for name in ('filename', 'sender', 'receiver', 'size', 'content_type', 'hash') if entry[name] is not None}
+            values['created_at'] = datetime.datetime.fromtimestamp(entry['mtime'], datetime.timezone.utc)
+            names = sorted(values)
+            cql = f'UPDATE {self.table} USING TTL ? SET nodes = nodes + ?, {", ".join(f"{name} = ?" for name in names)} WHERE transfer_id = ? AND folder = ?'
+            self.session.execute(self.prepare(cql), [ttl, {node}] + [values[name] for name in names] + [entry['transfer_id'], folder])
+        action = 'Claimed' if apply else 'Would claim'
+        print(f'{action} {claimed} transfers in {root} for node {node}' + (f', {skipped} about to expire left out' if skipped else ''))
+
+    def forget_node(self, node, apply):
+        changed = 0
+        statement = self.prepare(f'UPDATE {self.table} SET nodes = nodes - ? WHERE transfer_id = ? AND folder = ?')
+        for row in self.rows():
+            if node in (row.nodes or ()):
+                changed += 1
+                if apply:
+                    self.session.execute(statement, [{node}, row.transfer_id, row.folder])
+        print(f'{"Removed" if apply else "Would remove"} node {node} from {changed} transfers')
+
+    def move_node(self, old, new, apply):
+        changed = expired = 0
+        statement = self.prepare(f'UPDATE {self.table} USING TTL ? SET nodes = nodes + ? WHERE transfer_id = ? AND folder = ?')
+        remove = self.prepare(f'UPDATE {self.table} SET nodes = nodes - ? WHERE transfer_id = ? AND folder = ?')
+        for row in self.rows('transfer_id, folder, nodes, TTL(filename) AS ttl'):
+            if old not in (row.nodes or ()):
+                continue
+            changed += 1
+            if not apply:
+                continue
+            if row.ttl:
+                self.session.execute(statement, [row.ttl, {new}, row.transfer_id, row.folder])
+            else:
+                expired += 1
+            self.session.execute(remove, [{old}, row.transfer_id, row.folder])
+        print(f'{"Moved" if apply else "Would move"} {changed} transfers from node {old} to node {new}' + (f', {expired} already expired only removed' if expired else ''))
+
+
+if __name__ == '__main__':
+    process.configuration.subdirectory = 'sylkserver'
+
+    parser = argparse.ArgumentParser(description='Inspect and repair the SIP Thor file transfer locations.',
+                                     formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split('\n\n', 1)[1])
+    parser.add_argument('--config-dir', '--config-folder', dest='config_directory', default=None, metavar='PATH', help='Set a config directory.')
+    commands = parser.add_subparsers(dest='command', required=True)
+    command = commands.add_parser('show', help='the location rows of one transfer')
+    command.add_argument('transfer_id')
+    commands.add_parser('nodes', help='transfers and bytes per node')
+    command = commands.add_parser('claim', help="add this node to the rows of the transfers on its disk")
+    command.add_argument('--node', default=None, help='the node IP (default: [SIP] local_ip)')
+    command.add_argument('--apply', action='store_true')
+    command = commands.add_parser('forget-node', help='remove a node from every row')
+    command.add_argument('node')
+    command.add_argument('--apply', action='store_true')
+    command = commands.add_parser('move-node', help='replace a node by another in every row')
+    command.add_argument('old')
+    command.add_argument('new')
+    command.add_argument('--apply', action='store_true')
+    options = parser.parse_args()
+
+    if options.config_directory is not None:
+        process.configuration.local_directory = options.config_directory
+
+    from sylk.server import ServerConfig
+    ServerConfig.__cfgtype__(ServerConfig.__cfgfile__)
+
+    try:
+        import cassandra.cluster  # noqa: F401
+    except ImportError:
+        log.warning('The Cassandra driver (python3-cassandra) is not installed')
+        sys.exit(1)
+
+    locations = Locations()
+    try:
+        started = time.time()
+        if options.command == 'show':
+            locations.show(options.transfer_id)
+        elif options.command == 'nodes':
+            locations.nodes()
+        elif options.command == 'claim':
+            from sylk.configuration import SIPConfig
+            locations.claim(options.node or SIPConfig.local_ip.normalized, options.apply)
+        elif options.command == 'forget-node':
+            locations.forget_node(options.node, options.apply)
+        elif options.command == 'move-node':
+            locations.move_node(options.old, options.new, options.apply)
+        if options.command in ('claim', 'forget-node', 'move-node') and not options.apply:
+            print('Dry run, nothing changed: add --apply')
+    finally:
+        locations.close()
