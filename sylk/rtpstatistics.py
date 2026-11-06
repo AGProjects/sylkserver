@@ -41,6 +41,8 @@ class RTPStatisticsLogger(object):
             return None
         logger = cls(session, caller, logfile, interval, log)
         logger.start()
+        if log is not None:
+            log.info('RTP statistics of session %s from %s logged every %ds to %s' % (logger.call_id, caller, logger.interval, logfile))
         return logger
 
     def start(self):
@@ -93,14 +95,26 @@ class RTPStatisticsLogger(object):
         return lines
 
     def _run(self):
+        failed = idle = False
         try:
             while self.session is not None:
                 api.sleep(self.interval)
                 session = self.session
                 if session is None:
                     break
-                lines = self._lines(session)
+                try:
+                    lines = self._lines(session)
+                except Exception as e:
+                    # an exception would end this green thread silently, logging nothing ever again
+                    if not failed and self.log is not None:
+                        self.log.exception('Cannot read RTP statistics of session %s: %s' % (self.call_id, e))
+                    failed = True
+                    continue
                 if not lines:
+                    if not idle and self.log is not None:
+                        self.log.info('RTP statistics of session %s: no audio or video stream with statistics yet (streams: %s)' % (
+                            self.call_id, ', '.join('%s:%s' % (stream.type, 'none' if getattr(stream, 'statistics', None) is None else 'ok') for stream in session.streams or []) or 'none'))
+                    idle = True
                     continue
                 try:
                     with open(self.logfile, 'a') as f:

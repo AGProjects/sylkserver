@@ -42,6 +42,7 @@ from sylk.applications.conference.audio_level_udp import LevelUDPServer
 from sylk.applications.conference.configuration import get_room_config, ConferenceConfig
 from sylk.applications.conference.logger import log
 from sylk.applications.conference.radio_ptt import CONTENT_TYPE as RADIO_PTT_CONTENT_TYPE, RadioPTTController
+from sylk.rtpstatistics import RTPStatisticsLogger
 from sylk.payloads.conference_info_extensions import Duration
 from sylk.bonjour import BonjourService
 from sylk.configuration import ServerConfig, ThorNodeConfig
@@ -272,6 +273,7 @@ class Room(object):
         self.session_nickname_map = {}
         self.last_nicknames_map = {}
         self.participants_counter = Counter()
+        self._rtp_statistics = {}   # session -> RTPStatisticsLogger
         self.history = deque(maxlen=ConferenceConfig.history_size)
         # Audio-level sampling state (populated by _sample_audio_levels) and
         # the set of audio streams currently force-muted by the admin API.
@@ -680,6 +682,8 @@ class Room(object):
                 pass
         self._pending_evictions.clear()
         self._invitee_inviter.clear()
+        for session in list(self._rtp_statistics):
+            self._stop_rtp_statistics(session)
         self.conference_info_payload = None
         self.state = 'stopped'
 
@@ -1340,12 +1344,33 @@ class Room(object):
             log.warning('session %s: extracting device id from Contact failed: %s' % (session.call_id, e))
         return None
 
+    def _start_rtp_statistics(self, session):
+        # streams added later by a re-INVITE are picked up too: the logger reads session.streams on every tick
+        if session in self._rtp_statistics:
+            return
+        try:
+            stats_logger = RTPStatisticsLogger.start_for(session, '%s[%s]' % (session.remote_identity.uri, self.uri),
+                                                         ConferenceConfig.rtp_statistics_enabled,
+                                                         ConferenceConfig.rtp_statistics_log,
+                                                         ConferenceConfig.rtp_statistics_interval, log)
+        except Exception as e:
+            log.warning('Room %s - session %s: cannot start RTP statistics: %s' % (self.name, session.call_id, e))
+            return
+        if stats_logger is not None:
+            self._rtp_statistics[session] = stats_logger
+
+    def _stop_rtp_statistics(self, session):
+        stats_logger = self._rtp_statistics.pop(session, None)
+        if stats_logger is not None:
+            stats_logger.stop()
+
     def add_session(self, session):
         notification_center = NotificationCenter()
         notification_center.add_observer(self, sender=session)
         self.sessions.append(session)
         remote_uri = str(session.remote_identity.uri)
         self.participants_counter[remote_uri] += 1
+        self._start_rtp_statistics(session)
         try:
             self.radio_ptt.session_added(session)
         except Exception as e:
@@ -1487,6 +1512,7 @@ class Room(object):
         notification_center = NotificationCenter()
         notification_center.remove_observer(self, sender=session)
         self.sessions.remove(session)
+        self._stop_rtp_statistics(session)
         self.session_nickname_map.pop(session, None)
         self.radio_ptt.session_removed(session)
         remote_uri = str(session.remote_identity.uri)

@@ -90,9 +90,11 @@ of them are alive. Nodes are identified by IP only, nothing per node in DNS.
 `GET|HEAD|DELETE /webrtcgateway/internal/filetransfer/<folder>/<filename>`,
 answered only to source IPs that are live `webrtc_gateway` members (as
 `push_proxy.authorize_source` does with `thor_network`). Nodes connect to
-`https://<ip>:<local_port>` and verify the certificate against
-`[WebServer] hostname`; mutual TLS with the Thor certificate is the stronger
-alternative.
+`https://<ip>:<local_port>`. The certificate is not verified by default;
+with `[General] filetransfer_proxy_verify_tls` enabled it is verified against
+`[WebServer] hostname` with the system trust store. Mutual TLS with the Thor
+certificate is the stronger alternative. The source IP of a node is
+the address its outgoing connections use, which must be its `[SIP] local_ip`.
 
 ### MSRP pull, deletes, cancel, housekeeper
 

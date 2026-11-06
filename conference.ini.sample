@@ -43,6 +43,13 @@
 ; connected endpoints via a private chat message
 ; zrtp_auto_verify = True
 
+; Log per-call RTP statistics (RTT, loss, RX/TX bandwidth), one line per
+; stream every rtp_statistics_interval seconds, prefixed by Call-ID and
+; participant[room]
+; rtp_statistics_enabled = False
+; rtp_statistics_log = <log_dir>/conference/rtp.log
+; rtp_statistics_interval = 5
+
 ; Access Lists Default Policy
 ; Apache-style access lists for the caller using SIP domains or SIP URIs
 ; https://httpd.apache.org/docs/2.2/mod/mod_authz_host.html#order

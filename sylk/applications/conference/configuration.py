@@ -338,6 +338,13 @@ class ConferenceConfig(ConfigSection):
     # disable the periodic log entirely.
     audio_level_log_period = 5
 
+    # Per-call RTP statistics (RTT, loss, RX/TX bandwidth), one line per
+    # audio/video stream every rtp_statistics_interval seconds, prefixed by
+    # Call-ID and participant[room] (see sylk/rtpstatistics.py).
+    rtp_statistics_enabled = False
+    rtp_statistics_log = ConfigSetting(type=Path, value=Path(os.path.join(ServerConfig.log_dir.normalized, 'conference', 'rtp.log')))
+    rtp_statistics_interval = 5
+
     # How often (milliseconds) the server publishes a ConferenceRoomAudioLevels
     # notification. The notification is consumed by the admin SSE stream
     # and by the webrtcgateway, which pushes a real-time
