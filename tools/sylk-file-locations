@@ -7,6 +7,7 @@ the files of each file transfer (see docs/MULTI-NODE-FILE-TRANSFERS.md).
   sylk-file-locations claim [--node IP] [--apply]
   sylk-file-locations forget-node <IP> [--apply]
   sylk-file-locations move-node <OLD_IP> <NEW_IP> [--apply]
+  sylk-file-locations sync [NODE ...] [--rsync-option OPT ...] [--apply]
 
 show         the location rows of one transfer
 nodes        how many transfers, and bytes, each node holds (scans the table)
@@ -19,13 +20,25 @@ move-node    replace a node by another in every row, for when the whole
              file_transfer_dir of OLD_IP was copied to NEW_IP; the TTL a row
              has left is kept
 
-claim, forget-node and move-node are dry runs unless --apply is given.
+sync         copy this node's file_transfer_dir to other nodes with rsync over
+             ssh (by default to every other live webrtc_gateway node, as the
+             SylkServer running here sees them), into the same directory, then
+             claim the copied transfers for each node it reached; files are
+             only added or updated there, never removed. Run it as a user that
+             can ssh to the nodes and write there, or pass e.g.
+             --rsync-option=--rsync-path='sudo rsync'
+
+claim, forget-node, move-node and sync are dry runs unless --apply is given.
 """
 import argparse
+import json
 import logging
 import os
+import ssl
+import subprocess
 import sys
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -133,6 +146,42 @@ class Locations(object):
         action = 'Claimed' if apply else 'Would claim'
         print(f'{action} {claimed} transfers in {root} for node {node}' + (f', {skipped} about to expire left out' if skipped else ''))
 
+    def known_nodes(self):
+        nodes = set()
+        for row in self.rows('nodes'):
+            nodes.update(row.nodes or ())
+        return nodes
+
+    def sync(self, targets, rsync_options, apply):
+        from sylk.applications.webrtcgateway.configuration import GeneralConfig
+        from sylk.configuration import SIPConfig
+        node = SIPConfig.local_ip.normalized
+        if not targets:
+            live = live_nodes(node)
+            if live is None:
+                targets = sorted(self.known_nodes() - {node})
+                print(f'Using the nodes in the table instead: {", ".join(targets) or "none"}')
+            else:
+                targets = sorted(set(live) - {node})
+        targets = [target for target in targets if target != node]
+        if not targets:
+            print('No other node to sync to')
+            return
+        root = GeneralConfig.file_transfer_dir.normalized.rstrip('/')
+        failed = []
+        for target in targets:
+            host = f'[{target}]' if ':' in target else target
+            command = ['rsync', '-a', '--exclude=*.part'] + (['--dry-run', '--stats'] if not apply else ['--stats']) + list(rsync_options) + [f'{root}/', f'{host}:{root}/']
+            print(f'\n== {target}: {" ".join(command)}')
+            if subprocess.call(command) != 0:
+                print(f'rsync to {target} failed, its transfers are not claimed')
+                failed.append(target)
+                continue
+            self.claim(target, apply)
+        if failed:
+            print(f'\nFailed: {", ".join(failed)}')
+            sys.exit(1)
+
     def forget_node(self, node, apply):
         changed = 0
         statement = self.prepare(f'UPDATE {self.table} SET nodes = nodes - ? WHERE transfer_id = ? AND folder = ?')
@@ -161,6 +210,23 @@ class Locations(object):
         print(f'{"Moved" if apply else "Would move"} {changed} transfers from node {old} to node {new}' + (f', {expired} already expired only removed' if expired else ''))
 
 
+def live_nodes(node):
+    """The live webrtc_gateway nodes as the SylkServer running here sees them, or None."""
+    from sylk.configuration import WebServerConfig
+    scheme = 'https' if WebServerConfig.certificate else 'http'
+    host = f'[{node}]' if ':' in node else node
+    url = f'{scheme}://{host}:{WebServerConfig.local_port}/webrtcgateway/internal/nodes'
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(url, timeout=10, context=context) as response:
+            return json.load(response)['nodes']
+    except Exception as e:
+        print(f'Could not get the live nodes from the SylkServer at {url}: {e}')
+        return None
+
+
 if __name__ == '__main__':
     process.configuration.subdirectory = 'sylkserver'
 
@@ -176,6 +242,10 @@ if __name__ == '__main__':
     command.add_argument('--apply', action='store_true')
     command = commands.add_parser('forget-node', help='remove a node from every row')
     command.add_argument('node')
+    command.add_argument('--apply', action='store_true')
+    command = commands.add_parser('sync', help="rsync this node's files to other nodes and claim them there")
+    command.add_argument('nodes', nargs='*', metavar='NODE', help='node IPs (default: every other live webrtc_gateway node)')
+    command.add_argument('--rsync-option', action='append', default=[], metavar='OPT', help='extra rsync option, repeatable')
     command.add_argument('--apply', action='store_true')
     command = commands.add_parser('move-node', help='replace a node by another in every row')
     command.add_argument('old')
@@ -209,7 +279,9 @@ if __name__ == '__main__':
             locations.forget_node(options.node, options.apply)
         elif options.command == 'move-node':
             locations.move_node(options.old, options.new, options.apply)
-        if options.command in ('claim', 'forget-node', 'move-node') and not options.apply:
+        elif options.command == 'sync':
+            locations.sync(options.nodes, options.rsync_option, options.apply)
+        if options.command in ('claim', 'forget-node', 'move-node', 'sync') and not options.apply:
             print('Dry run, nothing changed: add --apply')
     finally:
         locations.close()

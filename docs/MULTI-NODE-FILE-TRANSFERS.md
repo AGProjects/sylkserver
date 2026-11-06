@@ -121,6 +121,10 @@ the address its outgoing connections use, which must be its `[SIP] local_ip`.
   live.
 - `move-node OLD NEW`: the whole tree of OLD was copied to NEW; replaces OLD by
   NEW in every row, keeping the TTL each row has left.
+- `sync [NODE ...]`: rsyncs this node's tree to the given nodes, or to every
+  other live `webrtc_gateway` node (asked from the local SylkServer at
+  `/webrtcgateway/internal/nodes`), and claims the copies for each node
+  reached; nothing is removed there.
 - `forget-node IP`: removes a decommissioned node from every row.
 - `show <transfer_id>`, `nodes`: inspect one transfer, or the transfers and
   bytes per node.

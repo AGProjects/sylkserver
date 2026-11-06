@@ -280,6 +280,18 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             return 'OK'
         return threads.deferToThread(remove)
 
+    # The live webrtc_gateway nodes, for the nodes themselves and for
+    # tools/sylk-file-locations run on one of them (it asks its own Thor IP)
+    @app.route('/internal/nodes', methods=['GET'])
+    def internal_nodes(self, request):
+        file_locations = FileLocations()
+        ip = request.getClientIP()
+        if not file_locations.enabled or ip not in file_locations.live_nodes():
+            file_transfers_log.warning(f'Internal nodes request from {ip} refused, not a live node')
+            raise Forbidden()
+        request.setHeader('Content-Type', 'application/json')
+        return json.dumps({'node': file_locations.node, 'nodes': sorted(file_locations.live_nodes())})
+
     # Cancel an upload in progress on this node, for the node that got the cancel request
     @app.route('/internal/cancel/<string:transfer_id>', methods=['POST'])
     def internal_cancel_upload(self, request, transfer_id):
