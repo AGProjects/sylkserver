@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""List the active conferences on every SylkServer node of the SIP Thor network,
+or show one: which node it is on, its home node, its participants and their
+streams.
+
+  sylk-conference-rooms [--node IP] [--json]
+  sylk-conference-rooms [--node IP] [--json] <room>
+
+<room> is the full conference URI (abcd@conference.example.com), or the bare
+name of an active one (abcd). For a room not active anywhere, it shows the
+node that would host it (that needs the full URI: the domain is part of the
+SIP Thor key).
+
+A conference is the SIP conference room of the conference application and the
+video room with the same URI. Its home is the conference_server node SIP Thor
+maps it to (thor-lookup --role conference_server); a room found on another node
+is flagged. Run it on a node: it asks that node's SylkServer for the live
+webrtc_gateway nodes, then every one of them. Without SIP Thor, only this node.
+"""
+import argparse
+import json
+import os
+import ssl
+import sys
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from application.process import process
+
+TIMEOUT = 10
+
+
+def duration(seconds):
+    if seconds is None:
+        return ''
+    seconds = int(seconds)
+    if seconds < 3600:
+        return f'{seconds // 60}m{seconds % 60:02d}s'
+    return f'{seconds // 3600}h{seconds % 3600 // 60:02d}m'
+
+
+def first_codec(offered):
+    """The preferred video codec of an offer description ('VP9/90000 (PT 98), VP8/...'), or 'none'."""
+    if not offered or not offered[0].isalnum():
+        return 'none'
+    return offered.split('/', 1)[0].split(',', 1)[0].strip() or 'none'
+
+
+def address(peer):
+    """'tcp4:1.2.3.4:5678' -> '1.2.3.4'"""
+    if not peer:
+        return ''
+    return peer.rsplit(':', 1)[0].partition(':')[2].strip('[]') or peer
+
+
+def short(text, width=36):
+    """A user agent in a few words: the application part of 'SylkRTC (...) - Blink Desktop 4.1.0'."""
+    text = (text or '').strip()
+    if ' - ' in text:
+        text = text.rsplit(' - ', 1)[1].strip()
+    return text if len(text) <= width else text[:width - 1] + '…'
+
+
+def yes(value):
+    return 'yes' if value else ''
+
+
+class Nodes(object):
+    def __init__(self, local):
+        from sylk.configuration import SIPConfig, WebServerConfig
+        self.scheme = 'https' if WebServerConfig.certificate else 'http'
+        self.port = WebServerConfig.local_port
+        # the SylkServer here: at the node address, where the web server listens, or over loopback
+        listen = WebServerConfig.local_ip.normalized
+        self.local_addresses = list(dict.fromkeys(address for address in (local, SIPConfig.local_ip.normalized, listen, '127.0.0.1')
+                                                  if address and address not in ('0.0.0.0', '::')))
+        self.local = None
+        self.context = ssl.create_default_context()
+        self.context.check_hostname = False
+        self.context.verify_mode = ssl.CERT_NONE
+        self.failed = {}
+
+    def get(self, node, path):
+        host = f'[{node}]' if ':' in node else node
+        url = f'{self.scheme}://{host}:{self.port}/webrtcgateway/internal/{urllib.parse.quote(path)}'
+        try:
+            with urllib.request.urlopen(url, timeout=TIMEOUT, context=self.context) as response:
+                return json.load(response)
+        except Exception as e:
+            self.failed[node] = str(e)
+            return None
+
+    def all(self, path):
+        """{node: answer} from every live node, the local one first."""
+        first = None
+        for address in self.local_addresses:
+            first = self.get(address, path)
+            if first is not None:
+                self.local = first.get('node') or address
+                self.failed.clear()
+                break
+        if first is None:
+            return {}
+        answers = {self.local: first}
+        for node in first.get('nodes', []):
+            if node != self.local:
+                answer = self.get(node, path)
+                if answer is not None:
+                    answers[node] = answer
+        return answers
+
+    def report_failures(self):
+        for node, error in sorted(self.failed.items()):
+            print(f'Node {node} did not answer: {error}', file=sys.stderr)
+
+
+def table(rows, headers, extras=None):
+    """Rows under headers; extras, when given, are lines printed under each row."""
+    widths = [max(len(str(value)) for value in column) for column in zip(headers, *rows)]
+    print('  '.join(str(value).ljust(width) for value, width in zip(headers, widths)).rstrip())
+    for index, row in enumerate(rows):
+        print('  '.join(str(value).ljust(width) for value, width in zip(row, widths)).rstrip())
+        for line in (extras[index] if extras else []):
+            print('        ' + line)
+
+
+def list_conferences(nodes, as_json):
+    answers = nodes.all('conferences')
+    if not answers:
+        nodes.report_failures()
+        sys.exit(1)
+    if as_json:
+        print(json.dumps(answers, indent=2))
+        return
+    rows = []
+    for node, answer in answers.items():
+        for conference in answer['conferences']:
+            sip = conference.get('sip') or {}
+            videoroom = conference.get('videoroom') or {}
+            home = conference.get('home')
+            rows.append([conference['uri'] + ('' if home == node else ' (!)'), node, home,
+                         sip.get('participants', ''), videoroom.get('publishers', ''), videoroom.get('relayed', '') or '',
+                         duration(videoroom.get('duration')), sip.get('subject', '')])
+    thor = next(iter(answers.values())).get('thor')
+    print(f'Nodes: {", ".join(answers)}' + ('' if thor else ' (SIP Thor not enabled: this node only)') + '\n')
+    if rows:
+        table(sorted(rows), ['ROOM', 'NODE', 'HOME', 'SIP', 'WEBRTC', 'RELAYED', 'DURATION', 'SUBJECT'])
+        if any(row[0].endswith('(!)') for row in rows):
+            print('\n(!) not on its home node: its participants there do not meet those on the home node')
+    else:
+        print('No active conferences')
+    nodes.report_failures()
+
+
+def show_conference(nodes, room, as_json):
+    room = room.strip()
+    if room.startswith('sip:'):
+        room = room[4:]
+    if '@' not in room:
+        # a bare room name: the active conference with that name
+        active = sorted({conference['uri'] for answer in nodes.all('conferences').values() for conference in answer['conferences']
+                         if conference['uri'].partition('@')[0].lower() == room.lower()})
+        if len(active) == 1:
+            room = active[0]
+        elif active:
+            print(f'Several active conferences are named {room}: {", ".join(active)}')
+            sys.exit(1)
+        else:
+            print(f'No active conference is named {room}; give its full URI ({room}@conference.<domain>) to see the node that would host it')
+            sys.exit(1)
+    answers = nodes.all(f'conferences/{room}')
+    if not answers:
+        nodes.report_failures()
+        sys.exit(1)
+    found = {node: answer for node, answer in answers.items() if answer.get('sip') or answer.get('videoroom')}
+    if as_json:
+        print(json.dumps(found, indent=2))
+        return
+    home = next(iter(answers.values())).get('home')
+    uri = next(iter(answers.values()))['uri']
+    if not found:
+        how = 'SIP Thor conference_server lookup' if answers[nodes.local].get('thor') else 'SIP Thor not enabled'
+        print(f'Conference {uri} is not active; it would be hosted on node {home} ({how})')
+        nodes.report_failures()
+        return
+    print(f'Conference {uri}')
+    print(f'  home node: {home} (' + ('SIP Thor conference_server lookup' if answers[nodes.local].get('thor') else 'SIP Thor not enabled') + ')')
+    for node, answer in found.items():
+        print(f'\n== on node {node}' + ('' if node == home else '   (!) NOT ITS HOME NODE'))
+        sip = answer.get('sip')
+        if sip:
+            print(f'\n  SIP conference: started {yes(sip["started"]) or "no"}' + (f', subject: {sip["subject"]}' if sip['subject'] else ''))
+            rows = [[entry.get('display_name') or '', entry.get('uri') or '', '+'.join(entry.get('media') or []),
+                     ', '.join(state for state, on in (('audio bridge', entry.get('is_audio_bridge')), ('muted', entry.get('muted')), ('on hold', entry.get('on_hold'))) if on)]
+                    for entry in sip['participants']]
+            if rows:
+                print()
+                table(rows, ['  NAME', 'URI', 'MEDIA', 'STATE'], [entry.get('rtp') or [] for entry in sip['participants']])
+        videoroom = answer.get('videoroom')
+        if videoroom:
+            media = '+'.join(kind for kind in ('audio', 'video') if videoroom.get(kind))
+            print(f'\n  Video room: Janus room {videoroom["janus_room_id"]}, {media or "no media"}, up {duration(videoroom["duration"])}, '
+                  f'max bitrate {videoroom.get("max_bitrate")}' + (f', {videoroom["video_rule"]}' if videoroom.get('video_rule') else ''))
+            rows = []
+            for entry in videoroom['participants']:
+                how = f'relayed by {entry["relayed_by"]}' if entry.get('relayed_by') else 'direct'
+                video = first_codec(entry.get('offered_video'))
+                if entry.get('extra_video_of'):
+                    video = f'{entry.get("label") or "extra"} ({video})'
+                slow = ','.join(name for name in ('upload', 'download') if entry.get('slow_' + name))
+                rows.append([entry.get('display_name') or '', entry.get('uri') or '', video, entry.get('subscriptions', 0),
+                             how, address(entry.get('connected_from')), short(entry.get('user_agent')), slow])
+            if rows:
+                print()
+                headers = ['  NAME', 'URI', 'VIDEO', 'FEEDS', 'JOINED', 'FROM', 'CLIENT', 'SLOW']
+                if not any(row[-1] for row in rows):
+                    headers, rows = headers[:-1], [row[:-1] for row in rows]
+                table(rows, headers, [entry.get('rtp') or [] for entry in videoroom['participants']])
+                if not answer.get('janus_admin'):
+                    print('\n  (ICE pairs of WebRTC participants: set [Janus] admin_url and admin_secret on this node)')
+            if videoroom.get('sip_participants'):
+                print('\n  SIP participants seen by the video room: ' + ', '.join(
+                    (entry.get('display_name') or entry.get('uri') or '?') + (' (muted)' if entry.get('muted') else '')
+                    for entry in videoroom['sip_participants']))
+    nodes.report_failures()
+
+
+if __name__ == '__main__':
+    process.configuration.subdirectory = 'sylkserver'
+
+    parser = argparse.ArgumentParser(description='List the active conferences on the SylkServer nodes, or show one.')
+    parser.add_argument('--config-dir', '--config-folder', dest='config_directory', default=None, metavar='PATH', help='Set a config directory.')
+    parser.add_argument('--node', default=None, help='the node to ask first (default: [SIP] local_ip of this one)')
+    parser.add_argument('--json', action='store_true', help='print the answers of the nodes as JSON')
+    parser.add_argument('room', nargs='?', help='the conference URI, e.g. abcd@conference.example.com')
+    options = parser.parse_args()
+
+    if options.config_directory is not None:
+        process.configuration.local_directory = options.config_directory
+
+    from sylk.server import ServerConfig
+    ServerConfig.__cfgtype__(ServerConfig.__cfgfile__)
+    from sylk.configuration import SIPConfig
+
+    nodes = Nodes(options.node or SIPConfig.local_ip.normalized)
+    if options.room:
+        show_conference(nodes, options.room, options.json)
+    else:
+        list_conferences(nodes, options.json)
