@@ -3,12 +3,12 @@
 
 Progressive drill-down:
 
-  sylk-dump-message-cassandra --accounts                                 list all accounts (+ message counts)
-  sylk-dump-message-cassandra <account>                                  list contacts we have messages with (+ counts)
-  sylk-dump-message-cassandra <account> <contact>                        counts per message content-type
-  sylk-dump-message-cassandra <account> <contact> --type T               counts per day (YYYYMMDD) for that type
-  sylk-dump-message-cassandra <account> <contact> --type T --date D      dump the actual messages for that day
-  sylk-dump-message-cassandra <account> --id ID                          dump a specific message by its message_id
+  sylk-cassandra-dump-messages --accounts                                 list all accounts (+ message counts)
+  sylk-cassandra-dump-messages <account>                                  list contacts we have messages with (+ counts)
+  sylk-cassandra-dump-messages <account> <contact>                        counts per message content-type
+  sylk-cassandra-dump-messages <account> <contact> --type T               counts per day (YYYYMMDD) for that type
+  sylk-cassandra-dump-messages <account> <contact> --type T --date D      dump the actual messages for that day
+  sylk-cassandra-dump-messages <account> --id ID                          dump a specific message by its message_id
 
 --type matches a content-type exactly or by prefix (e.g. 'text' matches text/plain
 and text/html). --date is YYYYMMDD. This is a standalone companion to sylk-db; it
