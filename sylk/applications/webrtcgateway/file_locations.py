@@ -103,6 +103,35 @@ class FileLocations(object, metaclass=Singleton):
             file_transfers_log.warning(f'[locations] Could not look up transfer {transfer_id}: {cassandra_error(e)}')
         return None
 
+    def locate(self, transfer_id, folders):
+        """Deferred firing with (folder, filename, live nodes other than this one, all its nodes)
+        of the transfer in one of folders (relative), or None without a location row."""
+        deferred = defer.Deferred()
+
+        @run_in_cassandra_thread(deferred=deferred)
+        def lookup():
+            row = self.find(transfer_id, folders)
+            result = None if row is None else (row.folder, row.filename, set(row.nodes))
+            reactor.callFromThread(deferred.callback, result)
+
+        def live(result):
+            if result is None:
+                return None
+            folder, filename, nodes = result
+            return folder, filename, sorted(nodes & (self.live_nodes() - {self.node})), nodes
+
+        lookup()
+        deferred.addCallback(live)
+        return deferred
+
+    def claim_folder(self, folder):
+        """A transfer was copied to folder (relative) on this node: add this node to its row."""
+        if not self.enabled:
+            return
+        entry = self._entry(GeneralConfig.file_transfer_dir.normalized, folder)
+        if entry is not None:
+            self._claim([entry])
+
     def release(self, transfer_id, folders):
         """The transfer in any of folders (relative) is deleted: ask the live nodes
         holding it to remove it and delete its location rows. Synchronous: call

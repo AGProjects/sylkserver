@@ -98,8 +98,11 @@ the address its outgoing connections use, which must be its `[SIP] local_ip`.
 
 ### MSRP pull, deletes, cancel, housekeeper
 
-- MSRP pull of a file held elsewhere: fetch it from the holder into the
-  canonical local path, claim it (this node becomes a second holder), accept.
+- MSRP pull of a file held elsewhere: a 180 is sent, the file and its `meta-`
+  sidecar are copied from a live holder into the same folder here, keeping the
+  modification time (so it expires with the original), this node claims it and
+  becomes a second holder, and the session is accepted. A copy that outlasts
+  the INVITE (the client gave up) is kept for the next pull.
 - Deletes (`release_transfer_files`, admin delete / orphans / PURGE): look up
   the rows, internal DELETE on each live holder (best effort), delete the rows.
 - Housekeeper: when it removes a transfer, it removes its IP from the row, and
@@ -109,11 +112,18 @@ the address its outgoing connections use, which must be its `[SIP] local_ip`.
 
 ### Migration and restore
 
+`tools/sylk-file-locations` (dry run unless `--apply`):
+
 - Restore: copy the backed up tree into `file_transfer_dir` of any node,
-  keeping relative paths; the next reconcile (hourly, or on demand) adds the
-  node to the rows. The dead IP left in the set is ignored, not being live.
-- `--forget-node IP`: an admin tool scanning the table by token range,
-  removing a decommissioned IP from every set.
+  keeping relative paths and modification times (`rsync -a`), then run
+  `sylk-file-locations claim --apply` there; without it, the next hourly
+  reconcile does the same. The dead IP left in the rows is ignored, not being
+  live.
+- `move-node OLD NEW`: the whole tree of OLD was copied to NEW; replaces OLD by
+  NEW in every row, keeping the TTL each row has left.
+- `forget-node IP`: removes a decommissioned node from every row.
+- `show <transfer_id>`, `nodes`: inspect one transfer, or the transfers and
+  bytes per node.
 
 ### Admin pages
 

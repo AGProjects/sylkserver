@@ -13,7 +13,10 @@ enabled, the certificate of the other node is also verified against
 [WebServer] hostname, the name all nodes share.
 """
 
+import os
 import urllib.parse
+
+from email.utils import parsedate_to_datetime
 
 from twisted.internet import defer, reactor
 from twisted.internet.protocol import Protocol
@@ -29,7 +32,7 @@ from sylk.configuration import WebServerConfig
 from .configuration import GeneralConfig
 from .logger import file_transfers_log
 
-__all__ = 'INTERNAL_PATH', 'proxy_download', 'remove_remote', 'cancel_remote'
+__all__ = 'INTERNAL_PATH', 'proxy_download', 'fetch_transfer', 'remove_remote', 'cancel_remote'
 
 
 INTERNAL_PATH = '/webrtcgateway/internal/filetransfer'
@@ -201,3 +204,79 @@ def cancel_remote(nodes, transfer_id):
     deferred = defer.DeferredList(requests, consumeErrors=True)
     deferred.addCallback(lambda results: next((node for ok, node in results if ok and node), None))
     return deferred
+
+
+class _FileWriter(Protocol):
+    """Writes the body of a node's answer to path, through path.part, firing done with True once
+    complete. The file keeps the modification time of the original, which its expiry counts from."""
+
+    def __init__(self, path, done, mtime=None):
+        self.path = path
+        self.mtime = mtime
+        self.partial = path + '.part'
+        self.done = done
+        self.file = open(self.partial, 'wb')
+
+    def dataReceived(self, data):
+        self.file.write(data)
+
+    def connectionLost(self, reason):
+        self.file.close()
+        complete = reason.check(ResponseDone) is not None
+        try:
+            if complete:
+                os.replace(self.partial, self.path)
+                if self.mtime is not None:
+                    os.utime(self.path, (self.mtime, self.mtime))
+            else:
+                os.unlink(self.partial)
+        except OSError as e:
+            file_transfers_log.warning(f'Could not store {self.path}: {e}')
+            complete = False
+        self.done.callback(complete)
+
+
+def fetch_file(node, folder, filename, path):
+    """Copy folder/filename from node to path. Deferred firing with True when done."""
+    def answered(response):
+        if response.code != 200:
+            response.deliverBody(_Discard())
+            return False
+        done = defer.Deferred()
+        try:
+            mtime = parsedate_to_datetime(response.headers.getRawHeaders('Last-Modified')[0]).timestamp()
+        except (TypeError, IndexError, ValueError):
+            mtime = None
+        try:
+            writer = _FileWriter(path, done, mtime)
+        except OSError as e:
+            file_transfers_log.warning(f'Could not store {path}: {e}')
+            response.deliverBody(_Discard())
+            return False
+        response.deliverBody(writer)
+        return done
+
+    def failed(failure):
+        file_transfers_log.warning(f'Could not fetch {folder}/{filename} from node {node}: {failure.getErrorMessage()}')
+        return False
+
+    deferred = agent().request(b'GET', internal_url(node, folder, filename).encode())
+    deferred.addCallbacks(answered, failed)
+    return deferred
+
+
+@defer.inlineCallbacks
+def fetch_transfer(nodes, folder, filename, directory):
+    """Copy a transfer -- its file and its meta- sidecar -- from the first of nodes
+    that has it into directory. Deferred firing with that node, or None."""
+    os.makedirs(directory, exist_ok=True)
+    for node in nodes:
+        fetched = yield fetch_file(node, folder, filename, os.path.join(directory, filename))
+        if not fetched:
+            continue
+        meta = 'meta-' + filename
+        if not (yield fetch_file(node, folder, meta, os.path.join(directory, meta))):
+            file_transfers_log.warning(f'Node {node} has no {meta} for {folder}')
+        file_transfers_log.info(f'Copied transfer {folder}/{filename} from node {node}')
+        return node
+    return None

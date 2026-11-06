@@ -24,11 +24,12 @@ from .audio_level_udp import AudioLevelUDPClient
 from .configuration import GeneralConfig
 from .datatypes import FileTransferData
 from .file_locations import FileLocations
+from .file_proxy import fetch_transfer
 from .sip_backends.sipsimple import SIPSimpleBackend, contact_token
 from .sip_handlers import FileTransferHandler, MessageHandler
 from .logger import log, messaging_log, addressbook_log, file_transfers_log, LogCategories, QUIET_CONTENT_TYPES
 from .errors import StorageError
-from .storage import TokenStorage, MessageStorage
+from .storage import TokenStorage, MessageStorage, transfer_folder_names
 from .web import WebHandler, AdminWebHandler
 
 
@@ -297,42 +298,104 @@ class WebRTCGatewayApplication(SylkApplication):
             return
 
         transfer_data = session.transfer_data
-        original_filename = transfer_data.filename
+        if self._find_pull_file(transfer_data):
+            self._serve_pull_file(session, stream, transfer_data.path, transfer_data.filename)
+        elif FileLocations().enabled:
+            # with SIP Thor, it may be on another node
+            self._fetch_pull_file(session, stream, transfer_data)
+        else:
+            file_transfers_log.warning(f'File transfer rejected, {transfer_data.filename} file is not found')
+            session.reject(500)
 
-        if not os.path.exists(transfer_data.full_path):
-            filename, ext = os.path.splitext(transfer_data.filename)
-            filename = re.sub(r"-[0-9]$", '', filename)
-            transfer_data.filename = f'{filename}{ext}'
+    @staticmethod
+    def _find_pull_file(transfer_data):
+        """Point transfer_data at the file on this node's disk: under either party, with or
+        without a -N suffix. Returns False, leaving transfer_data as it was, when it is not here."""
+        original = transfer_data.filename, transfer_data.prefix, transfer_data.path, transfer_data.url
 
-        if not os.path.exists(transfer_data.full_path):
-            transfer_data.filename = original_filename
-            transfer_data.update_path_for_receiver()
-
-        if not os.path.exists(transfer_data.full_path):
-            filename, ext = os.path.splitext(transfer_data.filename)
-            filename = re.sub(r"-[0-9]$", '', filename)
-            transfer_data.filename = f'{filename}{ext}'
+        def strip_suffix(filename):
+            name, ext = os.path.splitext(filename)
+            return re.sub(r"-[0-9]$", '', name) + ext
 
         if os.path.exists(transfer_data.full_path):
-            meta_filepath = os.path.join(transfer_data.path, f'meta-{transfer_data.filename}')
-            import json
-            from sipsimple.streams.msrp.filetransfer import FileSelector
-            try:
-                with open(meta_filepath, 'r') as meta_file:
-                    metadata = json.load(meta_file)
-            except (OSError, IOError,ValueError):
-                file_transfers_log.warning('Could load metadata %s' % meta_filepath)
+            return True
+        transfer_data.filename = strip_suffix(original[0])
+        if os.path.exists(transfer_data.full_path):
+            return True
+        transfer_data.filename = original[0]
+        transfer_data.update_path_for_receiver()
+        if os.path.exists(transfer_data.full_path):
+            return True
+        transfer_data.filename = strip_suffix(original[0])
+        if os.path.exists(transfer_data.full_path):
+            return True
+        transfer_data.filename, transfer_data.prefix, transfer_data.path, transfer_data.url = original
+        return False
+
+    def _serve_pull_file(self, session, stream, directory, filename):
+        import json
+        from sipsimple.streams.msrp.filetransfer import FileSelector
+        meta_filepath = os.path.join(directory, f'meta-{filename}')
+        try:
+            with open(meta_filepath, 'r') as meta_file:
+                metadata = json.load(meta_file)
+        except (OSError, IOError, ValueError):
+            file_transfers_log.warning('Could load metadata %s' % meta_filepath)
+            session.reject(404)
+            return
+        if stream.file_selector.hash != metadata.get('hash'):
+            file_transfers_log.warning(f'File transfer rejected, the hash of {filename} does not match')
+            session.reject(404)
+            return
+        stream.file_selector = FileSelector.for_file(os.path.join(directory, filename))
+        NotificationCenter().add_observer(self, sender=session)
+        self._accept_session(session, [stream])
+
+    def _fetch_pull_file(self, session, stream, transfer_data):
+        """Copy the transfer from a live node that holds it, then serve it from here."""
+        file_locations = FileLocations()
+        root = GeneralConfig.file_transfer_dir.normalized
+        description = f'{transfer_data.filename} ({transfer_data.transfer_id})'
+
+        def fetch(location):
+            if location is None:
+                file_transfers_log.warning(f'File transfer rejected, {description} file is not found')
                 session.reject(404)
                 return
-            if stream.file_selector.hash == metadata['hash']:
-                file_selector_disk = FileSelector.for_file(os.path.join(transfer_data.path, transfer_data.filename))
-                stream.file_selector = file_selector_disk
-                NotificationCenter().add_observer(self, sender=session)
-                self._accept_session(session, [stream])
+            folder, filename, nodes, stored_on = location
+            if not nodes:
+                file_transfers_log.warning(f'File transfer rejected, {description} is stored on unreachable node{"s" if len(stored_on) > 1 else ""} {", ".join(sorted(stored_on))}')
+                session.reject(404)
                 return
-        else:
-            file_transfers_log.warning(f'File transfer rejected, {original_filename} file is not found')
-            session.reject(500)
+            file_transfers_log.info(f'File transfer {description} is on node {", ".join(nodes)}, copying it here')
+            try:
+                session.send_ring_indication()     # copying can take a while
+            except Exception:
+                pass
+            deferred = fetch_transfer(nodes, folder, filename, os.path.join(root, folder))
+            deferred.addCallback(fetched, folder, filename)
+            return deferred
+
+        def fetched(node, folder, filename):
+            if node is None:
+                if session.state == 'incoming':
+                    file_transfers_log.warning(f'File transfer rejected, {description} could not be copied from any node')
+                    session.reject(404)
+                return
+            file_locations.claim_folder(folder)
+            if session.state != 'incoming':
+                file_transfers_log.info(f'File transfer {description} copied, but the session is {session.state}')
+                return
+            self._serve_pull_file(session, stream, os.path.join(root, folder), filename)
+
+        def failed(failure):
+            file_transfers_log.warning(f'File transfer rejected, could not get {description} from another node: {failure.getErrorMessage()}')
+            if session.state == 'incoming':
+                session.reject(500)
+
+        deferred = file_locations.locate(transfer_data.transfer_id, transfer_folder_names(transfer_data.sender.uri, transfer_data.receiver.uri, transfer_data.transfer_id))
+        deferred.addCallback(fetch)
+        deferred.addErrback(failed)
 
     def _reject_session(self, session, error, code=404):
         file_transfers_log.warning(f'File transfer rejected: {error}')
