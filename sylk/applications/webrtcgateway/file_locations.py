@@ -16,6 +16,14 @@ the transfers it stores (see docs/MULTI-NODE-FILE-TRANSFERS.md):
 A download of a transfer not on this node's disk asks :meth:`FileLocations.holders`
 which live nodes have it, and is relayed from one of them (see file_proxy.py).
 
+Removing a transfer:
+
+- :meth:`FileLocations.release` -- the transfer is deleted (its message, an
+  admin action): the live nodes holding it remove their copy and the location
+  rows go. A copy on a node that is down stays there until it expires.
+- :meth:`FileLocations.dropped` -- this node removed its own copy (the
+  housekeeper, an admin cleanup): it takes itself off the row.
+
 A node is known by [SIP] local_ip, the address it has in the SIP Thor network.
 Only active with SIP Thor enabled and the Cassandra backend.
 """
@@ -72,7 +80,76 @@ class FileLocations(object, metaclass=Singleton):
         network = getattr(ConferenceNode(), 'networks', {}).get('webrtc_gateway')
         if network is None:
             return set()
-        return {node.decode() if isinstance(node, bytes) else node for node in network.nodes}
+        for attempt in range(3):
+            try:
+                # also read from other threads, while the reactor thread may be updating it
+                nodes = list(network.nodes)
+            except RuntimeError:
+                continue
+            return {node.decode() if isinstance(node, bytes) else node for node in nodes}
+        return set()
+
+    def find(self, transfer_id, folders):
+        """The location row of the transfer in one of folders (relative), or None.
+        Synchronous: call it in the cassandra thread."""
+        if not self.enabled:
+            return None
+        from .models.storage.cassandra import FileTransferLocation
+        try:
+            for row in FileTransferLocation.objects(transfer_id=transfer_id):
+                if row.folder in folders and row.nodes:
+                    return row
+        except Exception as e:
+            file_transfers_log.warning(f'[locations] Could not look up transfer {transfer_id}: {cassandra_error(e)}')
+        return None
+
+    def release(self, transfer_id, folders):
+        """The transfer in any of folders (relative) is deleted: ask the live nodes
+        holding it to remove it and delete its location rows. Synchronous: call
+        it in the cassandra thread. Returns the folders it was known in."""
+        if not self.enabled:
+            return set()
+        from .file_proxy import remove_remote
+        from .models.storage.cassandra import FileTransferLocation
+        released = set()
+        others = self.live_nodes() - {self.node}
+        try:
+            for row in FileTransferLocation.objects(transfer_id=transfer_id):
+                if row.folder not in folders:
+                    continue
+                for node in sorted(set(row.nodes or ()) - {self.node}):
+                    if node in others:
+                        reactor.callFromThread(remove_remote, node, row.folder)
+                    else:
+                        file_transfers_log.info(f'[locations] Transfer {row.folder} stays on unreachable node {node} until it expires there')
+                FileTransferLocation.objects(transfer_id=transfer_id, folder=row.folder).delete()
+                self._claimed.discard(row.folder)
+                released.add(row.folder)
+        except Exception as e:
+            file_transfers_log.warning(f'[locations] Could not release transfer {transfer_id}: {cassandra_error(e)}')
+        return released
+
+    def forget_claim(self, folder):
+        """This node removed folder for the node that deleted its location row."""
+        self._claimed.discard(folder)
+
+    def dropped(self, folders):
+        """This node removed these transfer folders (relative) from its disk."""
+        if not self.enabled or not folders:
+            return
+        for folder in folders:
+            self._claimed.discard(folder)
+        self._drop(list(folders))
+
+    @run_in_cassandra_thread
+    def _drop(self, folders):
+        from .models.storage.cassandra import FileTransferLocation
+        node = self.node
+        try:
+            for folder in folders:
+                FileTransferLocation.objects(transfer_id=os.path.basename(folder), folder=folder).update(nodes__remove={node})
+        except Exception as e:
+            file_transfers_log.warning(f'[locations] Could not remove node {node} from transfer locations: {cassandra_error(e)}')
 
     def holders(self, transfer_id, folder):
         """Deferred firing with (nodes, stored_on): the live nodes other than this

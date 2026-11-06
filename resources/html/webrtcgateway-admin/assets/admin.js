@@ -1536,7 +1536,7 @@ async function ftFetch() {
       ${showContact ? `<td class="mono" style="font-size:12px;padding:8px 16px 8px 0${(t.contact || '').includes('@') ? '' : ';color:#94a3b8;font-style:italic'}" title="${t.direction === 'outgoing' ? 'sent to' : t.direction === 'incoming' ? 'received from' : ''}">${t.direction === 'outgoing' ? '→' : t.direction === 'incoming' ? '←' : ''} ${esc(t.contact)}</td>` : ''}
       <td class="mono" style="font-size:12px;padding:8px 16px 8px 0;word-break:break-all${t.filename ? '' : ';color:#94a3b8;font-style:italic'}">${esc(t.filename || 'unknown (encrypted metadata)')}</td>
       <td class="mono" style="font-size:12px;text-align:right;white-space:nowrap;padding:8px 16px 8px 0">${fmtBytes(t.bytes)}</td>
-      <td style="font-size:12px;white-space:nowrap;padding:8px 16px 8px 0">${t.in_db === false ? `<span style="color:#d97706">✓ ${fmtBytes(t.disk_bytes)} · no db entry</span>` : t.on_disk ? `<span style="color:var(--ok)">✓ ${fmtBytes(t.disk_bytes)}</span>` : '<span style="color:#dc2626">missing</span>'}</td>
+      <td style="font-size:12px;white-space:nowrap;padding:8px 16px 8px 0">${t.in_db === false ? `<span style="color:#d97706">✓ ${fmtBytes(t.disk_bytes)} · no db entry</span>` : t.on_disk ? `<span style="color:var(--ok)">✓ ${fmtBytes(t.disk_bytes)}${t.node ? ` · on ${esc(t.node)}` : ''}</span>` : '<span style="color:#dc2626">missing</span>'}</td>
       <td style="padding:8px 0;text-align:right"><button class="pbtn pbtn-kick" style="padding:3px 10px;font-size:12px"
           title="Delete this transfer: the database entry and its files on disk"
           onclick="ftDeleteTransfer('${encodeURIComponent(t.transfer_id || '')}','${encodeURIComponent(t.contact || '')}', this)">Delete</button></td>

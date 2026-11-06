@@ -119,6 +119,7 @@ class WebRTCGatewayApplication(SylkApplication):
     def clean_filetransfers(self):
         top = GeneralConfig.file_transfer_dir.normalized
         removed_dirs = removed_files = 0
+        dropped = []    # transfer folders removed: <H[0]>/<top>/<sub>/<transfer_id>
         for root, dirs, files in os.walk(top, topdown=False):
             for name in files:
                 file = os.path.join(root, name)
@@ -144,10 +145,15 @@ class WebRTCGatewayApplication(SylkApplication):
                 else:
                     removed_dirs += 1
                     file_transfers_log.info(f"[housekeeper] Removing expired file transfer dir {dir}")
+                    folder = os.path.relpath(dir, top)
+                    if folder.count(os.sep) == 3:
+                        dropped.append(folder)
 
         file_transfers_log.info(f"[housekeeper] Removed {removed_files} files, {removed_dirs} directories")
-        # claim the transfers on disk in the location table, see file_locations.py
+        # take this node off the location rows of the removed transfers, and
+        # claim the transfers on disk, see file_locations.py
         try:
+            FileLocations().dropped(dropped)
             FileLocations().reconcile()
         except Exception:
             file_transfers_log.exception('[locations] Reconcile failed')

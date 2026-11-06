@@ -133,6 +133,13 @@ rows of files that exist. Fixed in the same stage as the deletes.
 - `GET` is unauthenticated; the internal endpoint must not widen that.
 - Conference `/filesharing` assumes room and participants on one node; out of
   scope.
+- A transfer deleted while a node holding it is down stays on that node until
+  it expires there; when the node comes back, its reconcile claims it again, so
+  the file is downloadable by URL until then (its messages are gone).
+- `/transfers/summary/<account>` and `/media` count this node's disk only
+  (`/media` says which node). The admin transfer listing and purge of missing
+  files do use the location table: a file on another node shows as stored
+  `on <node>`, and is never purged as missing, even when that node is down.
 
 ## Stages
 

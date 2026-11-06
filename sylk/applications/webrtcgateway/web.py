@@ -46,7 +46,7 @@ from .configuration import (BUILTIN_WEBSERVER, AccountStorageConfig,
                             JanusConfig)
 from .datatypes import FileTransferData
 from .file_locations import FileLocations
-from .file_proxy import proxy_download
+from .file_proxy import cancel_remote, proxy_download
 from .factory import SylkWebSocketServerFactory
 from .janus import JanusBackend
 from .location import (LOCATION_CONTENT_TYPE, location_envelope,
@@ -58,7 +58,7 @@ from .protocol import SYLK_WS_PROTOCOL
 from .push_proxy import PushProxy
 from .sip_handlers import MessageHandler
 from .errors import StorageError
-from .storage import CASSANDRA_MODULES_AVAILABLE, MessageStorage, TokenStorage
+from .storage import CASSANDRA_MODULES_AVAILABLE, MessageStorage, TokenStorage, transfer_folder_names
 
 __all__ = 'WebHandler', 'AdminWebHandler'
 
@@ -259,6 +259,40 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             raise NotFound()
         return self._serve_transfer_file(request, path, filename, log_path, f' for node {ip}')
 
+    # Remove this node's copy of a transfer that was deleted on another node
+    # (see FileLocations.release). The node asking deletes the location row.
+    @app.route('/internal/filetransfer/<string:prefix>/<string:top>/<string:sub>/<string:transfer_id>', methods=['DELETE'])
+    def internal_filetransfer_delete(self, request, prefix, top, sub, transfer_id):
+        file_locations = FileLocations()
+        ip = request.getClientIP()
+        if not file_locations.enabled or ip not in file_locations.live_nodes():
+            file_transfers_log.warning(f'Internal file transfer request from {ip} refused, not a live node')
+            raise Forbidden()
+        root = GeneralConfig.file_transfer_dir.normalized
+        folder = safe_join(root, prefix, top, sub, transfer_id)
+        if not folder or not os.path.isdir(folder):
+            raise NotFound()
+
+        def remove():
+            rmtree(folder, ignore_errors=True)
+            file_locations.forget_claim(os.path.relpath(folder, root))
+            file_transfers_log.info(f'Removed transfer files {folder} for node {ip}')
+            return 'OK'
+        return threads.deferToThread(remove)
+
+    # Cancel an upload in progress on this node, for the node that got the cancel request
+    @app.route('/internal/cancel/<string:transfer_id>', methods=['POST'])
+    def internal_cancel_upload(self, request, transfer_id):
+        file_locations = FileLocations()
+        ip = request.getClientIP()
+        if not file_locations.enabled or ip not in file_locations.live_nodes():
+            file_transfers_log.warning(f'Internal cancel request from {ip} refused, not a live node')
+            raise Forbidden()
+        if not self._cancel_local_upload(transfer_id):
+            raise NotFound()
+        file_transfers_log.info(f'Cancelled upload {transfer_id} for node {ip}')
+        return 'OK'
+
     def _serve_transfer_file(self, request, path, filename, log_path, via=''):
         _, file_extension = os.path.splitext(path)
         render_type = 'inline' if file_extension.lower() in ('.jpg', '.png', '.jpeg', '.gif', '.mov', '.mp4', '.webm') else 'attachment'
@@ -291,17 +325,35 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
     @app.route('/filetransfer/cancel/<string:transfer_id>', methods=['POST', 'GET'])
     def cancel_upload(self, request, transfer_id):
         file_transfers_log.info(f'Cancel upload {transfer_id}')
-        channel = TrackedUploadHTTPChannel.active_uploads.get(transfer_id)
-        if channel:
-            try:
-                channel.transport.abortConnection()
-            except AttributeError:
-                pass
-            TrackedUploadHTTPChannel.active_uploads.pop(transfer_id, None)
+        if self._cancel_local_upload(transfer_id):
             file_transfers_log.debug(f'Cancelled upload {transfer_id}')
             return f"Cancelled upload {transfer_id}\n"
-        else:
+        file_locations = FileLocations()
+        others = sorted(file_locations.live_nodes() - {file_locations.node}) if file_locations.enabled else []
+        if not others:
             return f"No active upload with transfer_id {transfer_id}\n"
+        # with SIP Thor, the upload may be going to another node
+
+        def answer(node):
+            if node is None:
+                return f"No active upload with transfer_id {transfer_id}\n"
+            file_transfers_log.debug(f'Cancelled upload {transfer_id} on node {node}')
+            return f"Cancelled upload {transfer_id}\n"
+        deferred = cancel_remote(others, transfer_id)
+        deferred.addCallback(answer)
+        return deferred
+
+    @staticmethod
+    def _cancel_local_upload(transfer_id):
+        channel = TrackedUploadHTTPChannel.active_uploads.get(transfer_id)
+        if not channel:
+            return False
+        try:
+            channel.transport.abortConnection()
+        except AttributeError:
+            pass
+        TrackedUploadHTTPChannel.active_uploads.pop(transfer_id, None)
+        return True
 
     def _check_upload_token(self, request, account, token=None):
         """Authorise an upload by the account's API token.
@@ -1706,6 +1758,8 @@ class AdminWebHandler(object, metaclass=Singleton):
                 entry = dict(value) if ok else {'path': path, 'error': str(value.value)}
                 entry['note'] = note
                 out[key] = entry
+            if FileLocations().enabled:
+                out['node'] = FileLocations().node   # the sizes are this node's disk
             return json.dumps(out)
         dl.addCallback(assemble)
         return dl
@@ -1763,7 +1817,10 @@ class AdminWebHandler(object, metaclass=Singleton):
         with directories named by plain account or by the legacy hashed
         names (urlsafe_b64(md5(uri))), and the file may sit under either
         party depending on which side stored it, so every combination is
-        probed. Returns (filename, size) of the stored file or None."""
+        probed. Returns (filename, size) of the stored file or None.
+        With SIP Thor, a transfer stored on another node -- also one that
+        is down -- is found in its location row, as (filename, size, nodes).
+        Synchronous Cassandra lookup then: call it in the cassandra thread."""
         pairs = []
         for encode in (lambda u: u, self._hash_uri, lambda u: self._hash_uri('sip:' + u)):
             one, two = encode(account), encode(contact)
@@ -1796,6 +1853,10 @@ class AdminWebHandler(object, metaclass=Singleton):
                     fallback = (name, size)
             if fallback is not None:
                 return fallback
+        # with SIP Thor, on another node, reachable or not: (filename, size, node)
+        row = FileLocations().find(transfer_id, [os.path.join(top[:1], top, sub, transfer_id) for top, sub in pairs if top and sub])
+        if row is not None:
+            return row.filename, row.size or 0, ', '.join(sorted(row.nodes))
         return None
 
     def _orphan_transfer_dirs(self, root, account, contact_filter, db_ids):
@@ -1936,7 +1997,8 @@ class AdminWebHandler(object, metaclass=Singleton):
                                   'date': date,
                                   'sort_key': str(created_at or ''),
                                   'on_disk': stored is not None,
-                                  'disk_bytes': stored[1] if stored else 0})
+                                  'disk_bytes': stored[1] if stored else 0,
+                                  'node': stored[2] if stored and len(stored) > 2 else None})
             # reverse search: files on disk without a database entry
             for receiver, transfer_id, path, filename, size, mtime in self._orphan_transfer_dirs(root, account, contact_filter, db_ids):
                 by_type['nodb']['count'] += 1
@@ -2076,6 +2138,17 @@ class AdminWebHandler(object, metaclass=Singleton):
         purge()
         return deferred
 
+    def _transfer_dir_names(self, account, contact, transfer_id):
+        """The folders of _transfer_dirs, relative to the store, whether they exist here or not."""
+        variants = lambda uri: [name for name in (uri, self._hash_uri(uri), self._hash_uri('sip:' + uri)) if name]
+        names = []
+        for top in variants(account) + variants(contact):
+            for sub in variants(contact) + variants(account):
+                folder = os.path.join(top[:1], top, sub, transfer_id)
+                if folder not in names:
+                    names.append(folder)
+        return names
+
     def _transfer_dirs(self, root, account, contact, transfer_id):
         """Every existing directory of a transfer in the file store,
         across all layout variants: plain and legacy hashed names for
@@ -2149,6 +2222,11 @@ class AdminWebHandler(object, metaclass=Singleton):
                         continue
                     deleted_dirs += 1
                     removed_bytes += size
+                # with SIP Thor, the copies on the other nodes
+                local = {os.path.relpath(folder, root) for folder in self._transfer_dirs(root, account, contact, transfer_id)}
+                remote = FileLocations().release(transfer_id, self._transfer_dir_names(account, contact, transfer_id)) - local
+                if remote:
+                    result['remote_dirs'] = len(remote)
             except Exception as e:
                 result['ok'] = False
                 result['error'] = str(e)
@@ -2201,6 +2279,7 @@ class AdminWebHandler(object, metaclass=Singleton):
 
         def delete_orphans(db_ids):
             deleted, removed_bytes, errors = 0, 0, 0
+            dropped = []
             for receiver, transfer_id, path, filename, size, mtime in list(self._orphan_transfer_dirs(root, account, contact_filter, db_ids)):
                 try:
                     rmtree(path)
@@ -2209,6 +2288,8 @@ class AdminWebHandler(object, metaclass=Singleton):
                     continue
                 deleted += 1
                 removed_bytes += size
+                dropped.append(os.path.relpath(path, root))
+            FileLocations().dropped(dropped)
             result = {'ok': True, 'account': account, 'contact': contact_filter,
                       'deleted': deleted, 'bytes': removed_bytes}
             if errors:
@@ -2885,10 +2966,16 @@ class AdminWebHandler(object, metaclass=Singleton):
             file-transfer store; returns files/bytes removed."""
             root = GeneralConfig.file_transfer_dir.normalized
             removed_files, removed_bytes = 0, 0
+            dropped = []
             for name in (account, self._hash_uri(account), self._hash_uri('sip:' + account)):
                 base = os.path.join(root, name[:1], name)
                 if not os.path.isdir(base):
                     continue
+                for receiver in os.listdir(base):
+                    try:
+                        dropped.extend(os.path.join(name[:1], name, receiver, transfer_id) for transfer_id in os.listdir(os.path.join(base, receiver)))
+                    except OSError:
+                        pass
                 for dirpath, dirnames, filenames in os.walk(base):
                     for filename in filenames:
                         try:
@@ -2897,6 +2984,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                         except OSError:
                             pass
                 rmtree(base, ignore_errors=True)
+            FileLocations().dropped(dropped)
             self._du_cache.pop(root, None)   # invalidate the cached tile size
             return {'transfer_files': removed_files, 'transfer_bytes': removed_bytes}
 
@@ -2910,10 +2998,22 @@ class AdminWebHandler(object, metaclass=Singleton):
                 counts = {}
                 try:
                     deleted = 0
+                    transfers = []
                     for message in ChatMessage.objects(ChatMessage.account == account).limit(None):
+                        if (message.content_type or '').startswith(self.FILE_TRANSFER_CONTENT_TYPE) and message.contact:
+                            transfers.append((message.message_id, message.contact))
                         message.delete()
                         deleted += 1
                     counts['messages'] = deleted
+                    # with SIP Thor, the account's sent files on the other nodes, as purge_transfers removes them here
+                    file_locations = FileLocations()
+                    if file_locations.enabled:
+                        names = {account, self._hash_uri(account), self._hash_uri('sip:' + account)}
+                        remote = 0
+                        for transfer_id, contact in transfers:
+                            folders = [folder for folder in transfer_folder_names(account, contact, transfer_id) if folder.split(os.sep)[1] in names]
+                            remote += len(file_locations.release(transfer_id, folders))
+                        counts['transfer_locations'] = remote
                     deleted = 0
                     for acc in ChatAccount.objects(ChatAccount.account == account):
                         acc.delete()

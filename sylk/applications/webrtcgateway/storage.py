@@ -49,32 +49,44 @@ def _hash_uri(uri):
     return base64.urlsafe_b64encode(hashlib.md5(uri.encode('utf-8')).digest()).rstrip(b'=\n').decode('utf-8')
 
 
-def transfer_folders(account, contact, transfer_id):
-    """The folders of a transfer: it is stored once, under either party, by plain or legacy hashed name."""
+def transfer_folder_names(account, contact, transfer_id):
+    """The folders a transfer can have, relative to file_transfer_dir: it is stored once, under either party, by plain or legacy hashed name."""
     transfer_id = str(transfer_id or '')
     if not transfer_id or '/' in transfer_id or transfer_id.startswith('.') or not account or not contact:
         return []
-    root = GeneralConfig.file_transfer_dir.normalized
     folders = []
     for encode in (lambda uri: uri, _hash_uri, lambda uri: _hash_uri('sip:' + uri)):
         one, two = encode(account), encode(contact)
         for top, sub in ((one, two), (two, one)):
-            folder = os.path.join(root, top[:1], top, sub, transfer_id)
-            if folder not in folders and os.path.isdir(folder):
+            folder = os.path.join(top[:1], top, sub, transfer_id)
+            if folder not in folders:
                 folders.append(folder)
     return folders
 
 
+def transfer_folders(account, contact, transfer_id):
+    """The folders of a transfer on this node's disk."""
+    root = GeneralConfig.file_transfer_dir.normalized
+    return [os.path.join(root, folder) for folder in transfer_folder_names(account, contact, transfer_id) if os.path.isdir(os.path.join(root, folder))]
+
+
 def release_transfer_files(account, contact, transfer_id, peer_keeps):
-    """Remove the files of a transfer whose row of `account` is removed, unless the other party still has it."""
+    """Remove the files of a transfer whose row of `account` is removed, unless the other party still has it.
+
+    With SIP Thor, also from the other nodes that hold it (see file_locations.py),
+    which is done synchronously: on the Cassandra backend this runs in the
+    cassandra thread. Returns the number of transfer folders removed."""
     if peer_keeps:
         return 0
-    removed = 0
+    root = GeneralConfig.file_transfer_dir.normalized
+    removed = set()
     for folder in transfer_folders(account, contact, transfer_id):
         rmtree(folder, ignore_errors=True)
         file_transfers_log.info(f'Removed transfer files {folder}')
-        removed += 1
-    return removed
+        removed.add(os.path.relpath(folder, root))
+    from .file_locations import FileLocations
+    removed |= FileLocations().release(transfer_id, transfer_folder_names(account, contact, transfer_id))
+    return len(removed)
 
 
 # TODO: Maybe add some more metadata like the modification date so we know when a token was refreshed,

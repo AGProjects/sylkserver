@@ -29,10 +29,11 @@ from sylk.configuration import WebServerConfig
 from .configuration import GeneralConfig
 from .logger import file_transfers_log
 
-__all__ = 'INTERNAL_PATH', 'proxy_download'
+__all__ = 'INTERNAL_PATH', 'proxy_download', 'remove_remote', 'cancel_remote'
 
 
 INTERNAL_PATH = '/webrtcgateway/internal/filetransfer'
+INTERNAL_CANCEL_PATH = '/webrtcgateway/internal/cancel'
 
 CONNECT_TIMEOUT = 5
 
@@ -65,11 +66,14 @@ def agent():
     return _agent
 
 
-def internal_url(node, folder, filename):
+def node_url(node, path):
     scheme = 'https' if WebServerConfig.certificate else 'http'
     host = f'[{node}]' if ':' in node else node
-    path = urllib.parse.quote(f'{INTERNAL_PATH}/{folder}/{filename}')
-    return f'{scheme}://{host}:{WebServerConfig.local_port}{path}'
+    return f'{scheme}://{host}:{WebServerConfig.local_port}{urllib.parse.quote(path)}'
+
+
+def internal_url(node, folder, filename=None):
+    return node_url(node, f'{INTERNAL_PATH}/{folder}/{filename}' if filename else f'{INTERNAL_PATH}/{folder}')
 
 
 class _Discard(Protocol):
@@ -160,3 +164,40 @@ def proxy_download(request, nodes, folder, filename, log_path):
 
     ask_next()
     return done
+
+
+def remove_remote(node, folder):
+    """Ask node to remove its copy of the transfer folder. Best effort: a copy left behind expires there."""
+    def answered(response):
+        response.deliverBody(_Discard())
+        if response.code == 200:
+            file_transfers_log.info(f'Node {node} removed transfer files {folder}')
+        elif response.code != 404:
+            file_transfers_log.warning(f'Node {node} answered {response.code} to removing transfer files {folder}')
+
+    def failed(failure):
+        file_transfers_log.warning(f'Could not ask node {node} to remove transfer files {folder}: {failure.getErrorMessage()}')
+
+    deferred = agent().request(b'DELETE', internal_url(node, folder).encode())
+    deferred.addCallbacks(answered, failed)
+    return deferred
+
+
+def cancel_remote(nodes, transfer_id):
+    """Ask nodes to cancel the upload of transfer_id. Deferred firing with the node that had it, or None."""
+    def answered(response, node):
+        response.deliverBody(_Discard())
+        return node if response.code == 200 else None
+
+    def failed(failure, node):
+        file_transfers_log.warning(f'Could not ask node {node} to cancel upload {transfer_id}: {failure.getErrorMessage()}')
+        return None
+
+    requests = []
+    for node in nodes:
+        deferred = agent().request(b'POST', node_url(node, f'{INTERNAL_CANCEL_PATH}/{transfer_id}').encode())
+        deferred.addCallbacks(answered, failed, callbackArgs=(node,), errbackArgs=(node,))
+        requests.append(deferred)
+    deferred = defer.DeferredList(requests, consumeErrors=True)
+    deferred.addCallback(lambda results: next((node for ok, node in results if ok and node), None))
+    return deferred
