@@ -39,6 +39,8 @@ class SylkWebSocketServerProtocol(WebSocketServerProtocol):
         self.connection_handler = ConnectionHandler(self)
         self.connection_handler.start()
         self.connection_handler.log.connections.info('websocket connected from: {address}'.format(address=self.peer))
+        if self.connection_handler.relayed_by is not None:
+            self.connection_handler.log.connections.info('{address} is SIP Thor node {node}, relaying the video rooms of its clients here'.format(address=self.peer, node=self.connection_handler.relayed_by))
 
     def onMessage(self, payload, is_binary):
         if is_binary:

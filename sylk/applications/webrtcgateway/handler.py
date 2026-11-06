@@ -67,6 +67,7 @@ from .models import janus, sylkrtc
 from .sip_backends import SIPBackendError, get_backend_class
 from .sip_handlers import MessageHandler, log_uri
 from .storage import CassandraMessageStorage, MessageStorage, TokenStorage, storage_errback
+from .videoroom_home import VideoroomHomes, VideoroomRelay
 
 
 _SIP_URI_RE = re.compile(r'^sips?:[^\s@]+@[^\s@]+$')
@@ -1504,6 +1505,8 @@ class ConnectionHandler(object):
         self.sip_backends = {}         # SIP backend name -> SIPBackend (created on demand)
         self.sip_sessions = SessionContainer()        # type: SessionContainer[SIPSessionInfo]        # incoming and outgoing SIP sessions
         self.videoroom_sessions = SessionContainer()  # type: SessionContainer[VideoroomSessionInfo]  # publisher and subscriber sessions in video rooms
+        self.videoroom_relay = VideoroomRelay(self)   # requests for rooms living on another node, see videoroom_home.py
+        self.relayed_by = VideoroomHomes().relaying_node(protocol.peer)  # the node relaying this connection's video rooms, if another node does
         self.ready_event = GreenEvent()
         self.resolver = DNSLookup()
         self.proc = proc.spawn(self._operations_handler)
@@ -1534,6 +1537,7 @@ class ConnectionHandler(object):
                 self.send(sylkrtc.ReadyEvent(features=GATEWAY_FEATURES))
 
     def stop(self):
+        self.videoroom_relay.close()
         if self.state in (None, 'starting'):
             self._stop_pending = True
             return
@@ -1590,6 +1594,8 @@ class ConnectionHandler(object):
         handler(notification)
 
     def handle_message(self, message):
+        if self.videoroom_relay.handle(message):
+            return  # a room on another node: answered from there
         try:
             request = sylkrtc.SylkRTCRequest.from_message(message)
         except sylkrtc.ProtocolError as e:
@@ -2995,13 +3001,28 @@ class ConnectionHandler(object):
             self.log.info('publish {media} to room {room}: {label}, an extra video of session {parent}'.format(
                 room=request.uri, media=media, label=videoroom_session.label, parent=parent_feed.id))
         else:
-            self.log.info('publish {media} to room {room}'.format(room=request.uri, media=media))
+            relayed = ', relayed by SIP Thor node {}'.format(self.relayed_by) if self.relayed_by else ''
+            self.log.info('publish {media} to room {room}{relayed}'.format(room=request.uri, media=media, relayed=relayed))
             # the participant's chat leg to the room's focus; an extra video has none of its own
             notification_center = NotificationCenter()
             notification_center.add_observer(self, sender=videoroom_session.chat_handler)
             videoroom_session.chat_handler.start()
 
         self.send(sylkrtc.VideoroomSessionProgressEvent(session=videoroom_session.id))
+
+    def evict_videoroom_session(self, session, reason):
+        """End a video room session on the server's initiative (the room moved to another node); the client is told it ended."""
+        self.operations_queue.send(Operation(type='event', name='videoroom-evict', data=(session, reason)))
+
+    def _EH_videoroom_evict(self, data):
+        session, reason = data
+        if session not in self.videoroom_sessions:
+            return
+        try:
+            session.janus_handle.leave()    # Janus answers 'leaving ok', which cleans up the session and its feeds
+        except Exception as e:
+            self.log.warning('room {}: could not leave session {}: {}'.format(session.room.uri, session.id, e))
+        self.send(sylkrtc.VideoroomSessionTerminatedEvent(session=session.id, reason=reason))
 
     def _RH_videoroom_leave(self, request):
         try:

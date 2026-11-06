@@ -25,6 +25,7 @@ from .configuration import GeneralConfig
 from .datatypes import FileTransferData
 from .file_locations import FileLocations
 from .file_proxy import fetch_transfer
+from .videoroom_home import VideoroomHomes
 from .sip_backends.sipsimple import SIPSimpleBackend, contact_token
 from .sip_handlers import FileTransferHandler, MessageHandler
 from .logger import log, messaging_log, addressbook_log, file_transfers_log, LogCategories, QUIET_CONTENT_TYPES
@@ -110,8 +111,10 @@ class WebRTCGatewayApplication(SylkApplication):
         message_storage = MessageStorage()
         message_storage.load()
         self.clean_filetransfers()
+        VideoroomHomes().start()   # ends rooms here whose home moved to another node
 
     def stop(self):
+        VideoroomHomes().stop()
         self.web_handler.stop()
         self.admin_web_handler.stop()
         self.audio_level_client.stop()

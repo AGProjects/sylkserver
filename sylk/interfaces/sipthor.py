@@ -60,17 +60,41 @@ class ConferenceNode(EventServiceClient, metaclass=Singleton):
         # Needs to be called from a green thread
         self._shutdown()
 
-    def lookup_sip_proxy(self, key):
-        """Return the IP of the sip_proxy node responsible for key (the SIP address of record), or None"""
-        network = getattr(self, 'networks', {}).get('sip_proxy')
-        if network is None:
+    # Networks tracked besides this node's own roles, for lookups: sip_proxy
+    # (outbound proxy) and conference_server (the home node of a video room).
+    # A video room lives on its conference_server node, so every
+    # conference_server node must also run the webrtc_gateway role.
+    tracked_roles = ('sip_proxy', 'conference_server')
+
+    def lookup_node(self, role, key):
+        """Return the IP of the node of role responsible for key (as thor-lookup), or None"""
+        network = getattr(self, 'networks', {}).get(role)
+        if network is None or not network.nodes:
             return None
         try:
             node = network.lookup_node(key)
         except Exception:
-            log.exception('SIP Thor sip_proxy lookup failed for %s' % key)
+            log.exception('SIP Thor %s lookup failed for %s' % (role, key))
             return None
         return node.decode() if isinstance(node, bytes) else node
+
+    def lookup_sip_proxy(self, key):
+        """Return the IP of the sip_proxy node responsible for key (the SIP address of record), or None"""
+        return self.lookup_node('sip_proxy', key)
+
+    def _check_conference_nodes(self):
+        if 'webrtc_gateway' not in self.node.roles:
+            return
+        conference, webrtc = (set(node.decode() if isinstance(node, bytes) else node for node in self.networks[role].nodes) if role in self.networks else set()
+                              for role in ('conference_server', 'webrtc_gateway'))
+        missing = conference - webrtc
+        if missing != getattr(self, '_conference_nodes_missing', set()):
+            self._conference_nodes_missing = missing
+            if missing:
+                log.warning('conference_server node%s %s do%s not run webrtc_gateway: video rooms that SIP Thor maps there are kept on the node of each client, and their WebRTC participants on different nodes do not meet' % (
+                    's' if len(missing) > 1 else '', ', '.join(sorted(missing)), '' if len(missing) > 1 else 'es'))
+            else:
+                log.info('every conference_server node runs webrtc_gateway')
 
     def _monitor_event_servers(self):
         def wrapped_func():
@@ -102,7 +126,7 @@ class ConferenceNode(EventServiceClient, metaclass=Singleton):
         networks = self.networks
         role_map = ThorEntitiesRoleMap(event.message) # mapping between role names and lists of nodes with that role
         updated = False
-        for role in self.node.roles + ('sip_proxy',):
+        for role in dict.fromkeys(tuple(self.node.roles) + self.tracked_roles):
             try:
                 network = networks[role]
             except KeyError:
@@ -126,5 +150,11 @@ class ConferenceNode(EventServiceClient, metaclass=Singleton):
                 log.info("added %s node%s: %s" % (role, plural, ', '.join(added_nodes)))
                 updated = True
         if updated:
-            NotificationCenter().post_notification('ThorNetworkGotUpdate', sender=self, data=NotificationData(networks=self.networks))
+            self._check_conference_nodes()
+            # only the networks it always carried: the trusted Thor addresses
+            # (thor_network) are built from them, the ones tracked for lookups
+            # (tracked_roles) must not widen that
+            announced = set(self.node.roles) | {'sip_proxy'}
+            networks = {role: network for role, network in self.networks.items() if role in announced}
+            NotificationCenter().post_notification('ThorNetworkGotUpdate', sender=self, data=NotificationData(networks=networks))
 

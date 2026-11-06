@@ -47,6 +47,7 @@ from .configuration import (BUILTIN_WEBSERVER, AccountStorageConfig,
 from .datatypes import FileTransferData
 from .file_locations import FileLocations
 from .file_proxy import cancel_remote, proxy_download
+from .videoroom_home import VideoroomHomes
 from .factory import SylkWebSocketServerFactory
 from .janus import JanusBackend
 from .location import (LOCATION_CONTENT_TYPE, location_envelope,
@@ -291,6 +292,115 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             raise Forbidden()
         request.setHeader('Content-Type', 'application/json')
         return json.dumps({'node': file_locations.node, 'nodes': sorted(file_locations.live_nodes())})
+
+    # The conferences on this node -- SIP conference rooms of the conference
+    # application and video rooms -- for tools/sylk-conference-rooms run on
+    # any node of the SIP Thor network (it asks every webrtc_gateway node).
+    @app.route('/internal/conferences', methods=['GET'])
+    def internal_conferences(self, request):
+        homes = self._check_node_request(request)
+        request.setHeader('Content-Type', 'application/json')
+        conferences = {}
+        for uri, room in self._conference_rooms().items():
+            entry = conferences.setdefault(self._conference_key(uri), {'uri': self._conference_key(uri)})
+            entry['sip'] = {'participants': len(room.sessions), 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or ''}
+        for room in list(SylkWebSocketServerFactory.videorooms):
+            entry = conferences.setdefault(self._conference_key(room.uri), {'uri': self._conference_key(room.uri)})
+            publishers = [session for session in list(room._sessions) if getattr(session, 'type', None) == 'publisher']
+            entry['videoroom'] = {'uri': room.uri, 'janus_room_id': room.id, 'publishers': len(publishers),
+                                  'relayed': sum(1 for session in publishers if getattr(session.owner, 'relayed_by', None)),
+                                  'duration': int(time.time() - room.start_time)}
+        for entry in conferences.values():
+            entry['home'] = homes.home_or_self(entry['uri'])
+        return json.dumps({'node': homes.node, 'thor': homes.enabled, 'nodes': sorted(homes.live_nodes()), 'conferences': sorted(conferences.values(), key=lambda entry: entry['uri'])})
+
+    @app.route('/internal/conferences/<string:uri>', methods=['GET'])
+    def internal_conference(self, request, uri):
+        homes = self._check_node_request(request)
+        request.setHeader('Content-Type', 'application/json')
+        key = self._conference_key(uri)
+        result = {'node': homes.node, 'thor': homes.enabled, 'nodes': sorted(homes.live_nodes()), 'uri': key, 'home': homes.home_or_self(key), 'sip': None, 'videoroom': None}
+        room = next((room for room_uri, room in self._conference_rooms().items() if self._conference_key(room_uri) == key), None)
+        if room is not None:
+            rtp_by_call_id = {}
+            for session in list(room.sessions):
+                rtp_by_call_id[getattr(session, 'call_id', None)] = [
+                    '{} {}:{} <-> {}:{}'.format(stream.type, stream.local_rtp_address, stream.local_rtp_port, stream.remote_rtp_address, stream.remote_rtp_port)
+                    for stream in list(session.streams or []) if stream.type in ('audio', 'video')]
+            participants = []
+            for entry in room.get_participants():
+                participant = {name: entry.get(name) for name in ('participant_id', 'uri', 'contact_uri', 'display_name', 'is_audio_bridge',
+                                                                   'muted', 'on_hold', 'media', 'call_id')}
+                participant['rtp'] = rtp_by_call_id.get(entry.get('call_id'), [])
+                participants.append(participant)
+            result['sip'] = {'uri': room.uri, 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or '', 'participants': participants}
+        videoroom = next((room for room in list(SylkWebSocketServerFactory.videorooms) if self._conference_key(room.uri) == key), None)
+        if videoroom is not None:
+            from .handler import _room_video_rule
+            participants = []
+            for session in list(videoroom._sessions):
+                if getattr(session, 'type', None) != 'publisher':
+                    continue
+                account = getattr(session, 'account', None)
+                owner = getattr(session, 'owner', None)
+                parent = getattr(session, 'parent_feed', None)
+                participant = {
+                    'session_id': session.id,
+                    'janus_publisher_id': getattr(session, 'publisher_id', None),
+                    'uri': getattr(account, 'id', None),
+                    'display_name': getattr(account, 'display_name', None),
+                    'user_agent': getattr(account, 'user_agent', None),
+                    'offered_video': getattr(session, 'offered_video', None),
+                    'extra_video_of': parent.id if parent is not None else None,
+                    'label': getattr(session, 'label', None),
+                    'subscriptions': len(list(getattr(session, 'feeds', None) or [])),
+                    'slow_download': bool(getattr(session, 'slow_download', False)),
+                    'slow_upload': bool(getattr(session, 'slow_upload', False)),
+                    'connected_from': getattr(getattr(owner, 'protocol', None), 'peer', None),
+                    'relayed_by': getattr(owner, 'relayed_by', None),
+                }
+                participants.append(participant)
+            sip_roster = [{'uri': entry.get('uri'), 'display_name': entry.get('display_name'), 'muted': entry.get('muted')}
+                          for entry in list(getattr(videoroom, 'sip_participants', None) or [])]
+            result['videoroom'] = {'uri': videoroom.uri, 'janus_room_id': videoroom.id, 'audio': videoroom.audio, 'video': videoroom.video,
+                                   'duration': int(time.time() - videoroom.start_time),
+                                   'max_bitrate': getattr(videoroom.config, 'max_bitrate', None),
+                                   'video_rule': _room_video_rule(videoroom),
+                                   'participants': participants, 'sip_participants': sip_roster}
+        return json.dumps(result)
+
+    @staticmethod
+    def _check_node_request(request):
+        # this machine (loopback or its own addresses) or a live webrtc_gateway node
+        homes = VideoroomHomes()
+        ip = request.getClientIP()
+        own = {'127.0.0.1', '::1', WebServerConfig.local_ip.normalized}
+        if ip not in own and ip not in homes.live_nodes():
+            file_transfers_log.warning(f'Internal conferences request from {ip} refused, not a live node')
+            raise Forbidden()
+        return homes
+
+    @staticmethod
+    def _conference_key(uri):
+        try:
+            return VideoroomHomes.conference_key(uri)
+        except Exception:
+            return uri
+
+    @staticmethod
+    def _conference_rooms():
+        """The rooms of the conference application on this node, by URI, when it runs here."""
+        from sylk.applications import ApplicationRegistry
+        from sylk.configuration import ServerConfig
+        registry = ApplicationRegistry()
+        if 'conference' not in registry or 'conference' in ServerConfig.disabled_applications:
+            return {}
+        try:
+            # the registry holds the application instances; key by the room's own URI
+            return {room.uri: room for room in list(registry['conference']._rooms.values())}
+        except Exception as e:
+            log.warning(f'Cannot read the conference rooms: {e}')
+            return {}
 
     # Cancel an upload in progress on this node, for the node that got the cancel request
     @app.route('/internal/cancel/<string:transfer_id>', methods=['POST'])

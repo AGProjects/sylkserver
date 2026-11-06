@@ -140,15 +140,15 @@ def list_conferences(nodes, as_json):
             sip = conference.get('sip') or {}
             videoroom = conference.get('videoroom') or {}
             home = conference.get('home')
-            rows.append([conference['uri'] + ('' if home == node else ' (!)'), node, home,
+            rows.append([conference['uri'], node if home == node else f'{node} (!) home is {home}',
                          sip.get('participants', ''), videoroom.get('publishers', ''), videoroom.get('relayed', '') or '',
                          duration(videoroom.get('duration')), sip.get('subject', '')])
     thor = next(iter(answers.values())).get('thor')
     print(f'Nodes: {", ".join(answers)}' + ('' if thor else ' (SIP Thor not enabled: this node only)') + '\n')
     if rows:
-        table(sorted(rows), ['ROOM', 'NODE', 'HOME', 'SIP', 'WEBRTC', 'RELAYED', 'DURATION', 'SUBJECT'])
-        if any(row[0].endswith('(!)') for row in rows):
-            print('\n(!) not on its home node: its participants there do not meet those on the home node')
+        table(sorted(rows), ['ROOM', 'NODE', 'SIP', 'WEBRTC', 'RELAYED', 'DURATION', 'SUBJECT'])
+        if any('(!)' in row[1] for row in rows):
+            print('\n(!) not on its home node: its participants there do not meet those on the home node; they are ended within a minute and rejoin there')
     else:
         print('No active conferences')
     nodes.report_failures()
@@ -217,9 +217,7 @@ def show_conference(nodes, room, as_json):
                 headers = ['  NAME', 'URI', 'VIDEO', 'FEEDS', 'JOINED', 'FROM', 'CLIENT', 'SLOW']
                 if not any(row[-1] for row in rows):
                     headers, rows = headers[:-1], [row[:-1] for row in rows]
-                table(rows, headers, [entry.get('rtp') or [] for entry in videoroom['participants']])
-                if not answer.get('janus_admin'):
-                    print('\n  (ICE pairs of WebRTC participants: set [Janus] admin_url and admin_secret on this node)')
+                table(rows, headers)
             if videoroom.get('sip_participants'):
                 print('\n  SIP participants seen by the video room: ' + ', '.join(
                     (entry.get('display_name') or entry.get('uri') or '?') + (' (muted)' if entry.get('muted') else '')
