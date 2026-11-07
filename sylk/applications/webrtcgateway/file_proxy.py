@@ -13,6 +13,7 @@ enabled, the certificate of the other node is also verified against
 [WebServer] hostname, the name all nodes share.
 """
 
+import json
 import os
 import urllib.parse
 
@@ -21,7 +22,7 @@ from email.utils import parsedate_to_datetime
 from twisted.internet import defer, reactor
 from twisted.internet.protocol import Protocol
 from twisted.internet.ssl import CertificateOptions, optionsForClientTLS
-from twisted.web.client import Agent, HTTPConnectionPool, ResponseDone
+from twisted.web.client import Agent, HTTPConnectionPool, ResponseDone, readBody
 from twisted.web.http_headers import Headers
 from twisted.web.iweb import IPolicyForHTTPS
 from werkzeug.exceptions import NotFound
@@ -32,7 +33,7 @@ from sylk.configuration import WebServerConfig
 from .configuration import GeneralConfig
 from .logger import file_transfers_log
 
-__all__ = 'INTERNAL_PATH', 'proxy_download', 'fetch_transfer', 'remove_remote', 'cancel_remote'
+__all__ = 'INTERNAL_PATH', 'proxy_download', 'fetch_transfer', 'remove_remote', 'cancel_remote', 'fetch_json'
 
 
 INTERNAL_PATH = '/webrtcgateway/internal/filetransfer'
@@ -167,6 +168,21 @@ def proxy_download(request, nodes, folder, filename, log_path):
 
     ask_next()
     return done
+
+
+def fetch_json(node, path, timeout=5):
+    """Deferred firing with the JSON a node answers to GET path, failing on an
+    error answer or after timeout seconds."""
+    def answered(response):
+        if response.code != 200:
+            response.deliverBody(_Discard())
+            raise RuntimeError(f'answered {response.code}')
+        return readBody(response).addCallback(lambda body: json.loads(body.decode('utf-8')))
+
+    deferred = agent().request(b'GET', node_url(node, path).encode())
+    deferred.addCallback(answered)
+    deferred.addTimeout(timeout, reactor)
+    return deferred
 
 
 def remove_remote(node, folder):

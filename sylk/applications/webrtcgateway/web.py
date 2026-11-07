@@ -314,6 +314,14 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             entry['home'] = homes.home_or_self(entry['uri'])
         return json.dumps({'node': homes.node, 'thor': homes.enabled, 'nodes': sorted(homes.live_nodes()), 'conferences': sorted(conferences.values(), key=lambda entry: entry['uri'])})
 
+    # The WebSocket connections on this node, for the admin End-points page of
+    # any node of the SIP Thor network (it asks every webrtc_gateway node).
+    @app.route('/internal/endpoints', methods=['GET'])
+    def internal_endpoints(self, request):
+        homes = self._check_node_request(request)
+        request.setHeader('Content-Type', 'application/json')
+        return json.dumps({'node': homes.node, 'endpoints': AdminWebHandler.local_endpoints()})
+
     @app.route('/internal/conferences/<string:uri>', methods=['GET'])
     def internal_conference(self, request, uri):
         homes = self._check_node_request(request)
@@ -376,7 +384,7 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
         ip = request.getClientIP()
         own = {'127.0.0.1', '::1', WebServerConfig.local_ip.normalized}
         if ip not in own and ip not in homes.live_nodes():
-            file_transfers_log.warning(f'Internal conferences request from {ip} refused, not a live node')
+            file_transfers_log.warning(f'Internal request {request.path.decode(errors="replace")} from {ip} refused, not a live node')
             raise Forbidden()
         return homes
 
@@ -1637,14 +1645,47 @@ class AdminWebHandler(object, metaclass=Singleton):
             return peer, None
         return host, port
 
+    ENDPOINTS_NODE_TIMEOUT = 5
+
     @app.route('/endpoints', methods=['GET'])
     def list_endpoints(self, request):
+        # With SIP Thor, the connections of every live webrtc_gateway node:
+        # each is asked through /internal/endpoints and its rows tagged with
+        # it; a node that does not answer is reported in 'nodes'.
         self._check_auth(request)
         request.setHeader('Content-Type', 'application/json')
+        locations = FileLocations()
+        if not locations.enabled:
+            endpoints = self.local_endpoints()
+            return json.dumps({'total': len(endpoints), 'endpoints': endpoints})
+        from .file_proxy import fetch_json
+        node = locations.node
+        endpoints = [dict(endpoint, node=node) for endpoint in self.local_endpoints()]
+        others = sorted(locations.live_nodes() - {node})
+        status = {node: 'ok'}
+
+        def answered(result, other):
+            status[other] = 'ok'
+            endpoints.extend(dict(endpoint, node=other) for endpoint in result.get('endpoints', []))
+
+        def failed(failure, other):
+            status[other] = failure.getErrorMessage() or failure.type.__name__
+            log.warning(f'Admin end-points: node {other} did not answer: {status[other]}')
+
+        def assemble(_):
+            endpoints.sort(key=lambda e: ((e['accounts'][0]['uri'] or '~') if e['accounts'] else '~', e['node'], e['address']))
+            return json.dumps({'total': len(endpoints), 'endpoints': endpoints, 'node': node, 'nodes': status})
+
+        queries = [fetch_json(other, '/webrtcgateway/internal/endpoints', self.ENDPOINTS_NODE_TIMEOUT).addCallbacks(answered, failed, callbackArgs=(other,), errbackArgs=(other,)) for other in others]
+        return defer.DeferredList(queries).addCallback(assemble)
+
+    @classmethod
+    def local_endpoints(cls):
+        """The WebSocket connections on this node."""
         endpoints = []
         for connection in list(SylkWebSocketServerFactory.connections):
             handler = connection.connection_handler
-            host, port = self._peer_address(connection)
+            host, port = cls._peer_address(connection)
             accounts = []
             if handler is not None:
                 for account in list(handler.accounts_map.values()):
@@ -1664,7 +1705,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                 'accounts': accounts,
             })
         endpoints.sort(key=lambda e: ((e['accounts'][0]['uri'] or '~') if e['accounts'] else '~', e['address']))
-        return json.dumps({'total': len(endpoints), 'endpoints': endpoints})
+        return endpoints
 
     # ------------------------------------------------------------------
     # Sessions — real-time one-to-one (SIP) sessions across all connected

@@ -318,18 +318,23 @@ function showDashboard(username) {
           <h2>End-points</h2>
           <span class="count" id="epCount">—</span>
           <span class="spacer"></span>
+          <select id="epNode" onchange="loadEndpoints()" class="calls-input" style="display:none;margin-right:10px">
+            <option value="">All nodes</option>
+          </select>
           <button class="btn btn-accent" onclick="loadEndpoints()">Refresh</button>
         </div>
         <div class="card" id="chart-endpoints" style="margin-bottom:14px;padding:16px 20px"></div>
+        <div id="epNodes"></div>
         <div class="card">
           <table>
             <thead><tr>
               <th>URI</th>
               <th class="hide">User agent</th>
               <th>Connection</th>
+              <th id="epNodeHead" style="display:none">Node</th>
             </tr></thead>
             <tbody id="epBody">
-              <tr><td colspan="3" class="empty">Loading…</td></tr>
+              <tr><td colspan="4" class="empty">Loading…</td></tr>
             </tbody>
           </table>
         </div>
@@ -460,12 +465,33 @@ async function loadEndpoints() {
   const r = await api('endpoints');
   if (r.status === 403) { boot(); return; }
   const j = await r.json().catch(() => ({ endpoints: [] }));
-  const eps = j.endpoints || [];
-  $('epCount').textContent = eps.length + (eps.length === 1 ? ' connection' : ' connections');
+  // with SIP Thor: the connections of every node, each tagged with its node
+  const multi = !!j.nodes;
+  const sel = $('epNode');
+  const nodes = multi ? Object.keys(j.nodes).sort() : [];
+  if (sel) {
+    const chosen = sel.value;
+    sel.style.display = multi ? '' : 'none';
+    sel.innerHTML = '<option value="">All nodes</option>' + nodes.map(n =>
+      `<option value="${esc(n)}"${n === chosen ? ' selected' : ''}>${esc(n)}${n === j.node ? ' (this node)' : ''}</option>`).join('');
+  }
+  $('epNodeHead').style.display = multi ? '' : 'none';
+  const failed = nodes.filter(n => j.nodes[n] !== 'ok');
+  $('epNodes').innerHTML = failed.length
+    ? `<div class="card" style="padding:12px 16px;margin-bottom:14px">${failed.map(n =>
+        `<div class="err">Node <span class="mono">${esc(n)}</span> did not answer (${esc(j.nodes[n])}): its end-points are missing.</div>`).join('')}</div>`
+    : '';
+  const node = sel && multi ? sel.value : '';
+  const eps = (j.endpoints || []).filter(ep => !node || ep.node === node);
+  const perNode = multi && !node && nodes.length > 1
+    ? ' · ' + nodes.filter(n => j.nodes[n] === 'ok').map(n => `${n} ${(j.endpoints || []).filter(ep => ep.node === n).length}`).join(', ')
+    : '';
+  $('epCount').textContent = eps.length + (eps.length === 1 ? ' connection' : ' connections') + perNode;
   const body = $('epBody');
   if (!body) return;
+  const cols = multi ? 4 : 3;
   if (!eps.length) {
-    body.innerHTML = `<tr><td colspan="3" class="empty">No connected end-points right now.</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${cols}" class="empty">No connected end-points right now.</td></tr>`;
     return;
   }
   // One row per account; a connection with no account yet gets a
@@ -475,10 +501,10 @@ async function loadEndpoints() {
     if (ep.accounts && ep.accounts.length) {
       ep.accounts.forEach(a => rows.push({
         uri: a.uri, name: a.display_name, ua: a.user_agent,
-        reg: a.registration_state, addr: ep.address,
+        reg: a.registration_state, addr: ep.address, node: ep.node,
       }));
     } else {
-      rows.push({ uri: null, name: null, ua: null, reg: null, addr: ep.address });
+      rows.push({ uri: null, name: null, ua: null, reg: null, addr: ep.address, node: ep.node });
     }
   });
   body.innerHTML = rows.map(row => {
@@ -498,6 +524,7 @@ async function loadEndpoints() {
       <td>${uri}</td>
       <td class="hide" style="font-size:13px;color:#475569">${esc(row.ua || '—')}</td>
       <td class="mono">${esc(row.addr || '—')}</td>
+      ${multi ? `<td class="mono" style="font-size:12px;color:#64748b">${esc(row.node || '')}${row.node === j.node ? ' <span style="font-size:11px">(this node)</span>' : ''}</td>` : ''}
     </tr>`;
   }).join('');
 }
