@@ -61,6 +61,16 @@ The unit grants only `CAP_NET_RAW`/`CAP_NET_ADMIN` (so tcpdump works without
 full root) and runs as the `sylkserver` user so it can write under `log_dir`.
 Old call folders are pruned after `retention_days`.
 
+## One capture per leg
+
+A call between two users of the same Janus has two legs there: the caller's
+handle (`calling`) and the callee's (`incomingcall`). Each is captured on its
+own, as `<Call-ID>.outgoing` and `<Call-ID>.incoming` (the `call_id` of its
+folder, meta.json and summary.json, which also carry `sip_call_id` and
+`direction`). `/calls/<Call-ID>.<direction>` returns one leg; `/calls/<Call-ID>`
+still works and returns the newest. In `poll` mode the direction is not known
+and captures keep the plain Call-ID.
+
 ## Automatic capture
 
 A call starting in Janus *is* the trigger — the daemon starts a capture for the

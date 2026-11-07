@@ -614,6 +614,10 @@ class CallCapture(object):
         # kept as an explicit field in the saved JSON.
         self.sip_call_id = params.get('sip_call_id') or params['call_id']
         self.sylk_session_id = params.get('sylk_session_id')  # X-Sylk-Session-Id
+        # the leg: 'outgoing' (the caller's Janus handle) or 'incoming' (the
+        # callee's); call_id is then '<sip_call_id>.<direction>', so both legs
+        # of a call through this Janus have their own capture
+        self.direction = params.get('direction')
         self.iface = params.get('interface') or defaults['interface']
         self.expected_pps = int(params.get('expected_pps') or defaults['expected_pps'])
         self.mediaproxy_ip = params.get('mediaproxy_ip') or defaults.get('mediaproxy_ip')
@@ -723,6 +727,7 @@ class CallCapture(object):
         meta = {
             'call_id': self.call_id,
             'sip_call_id': self.sip_call_id,
+            'direction': self.direction,
             'sylk_session_id': self.sylk_session_id,
             'dir': str(self.dir),
             'host': os.uname().nodename,
@@ -1242,6 +1247,7 @@ class CallCapture(object):
         return {
             'call_id': self.call_id,
             'sip_call_id': self.sip_call_id,
+            'direction': self.direction,
             'sylk_session_id': self.sylk_session_id,
             'reason': reason,
             'duration_s': round(duration, 1),
@@ -1465,6 +1471,7 @@ class CallCapture(object):
             duration = 0
         return {
             'call_id': self.call_id,
+            'direction': self.direction,
             'status': self.status,
             'started_at': self.started_at and datetime.datetime.fromtimestamp(self.started_at).astimezone().isoformat(),
             'duration_s': duration,
@@ -1854,7 +1861,11 @@ class JanusEventReceiver(object):
                 ua = find_user_agent(ev)
                 if ua:
                     st['ua_remote'] = ua
-            elif evname in ('calling', 'sip-out'):
+            if evname == 'calling':
+                st['direction'] = 'outgoing'     # this handle places the call: the caller's leg
+            elif evname == 'incomingcall':
+                st['direction'] = 'incoming'     # this handle receives it: the callee's leg
+            if evname in ('calling', 'sip-out'):
                 # our outgoing offer -> Janus' own SIP-side RTP IP:port
                 loc = find_sip_media(ev)
                 if loc:
@@ -1894,8 +1905,12 @@ class JanusEventReceiver(object):
         mp = st.get('mediaproxy_ip')
         if mp and mp == local_ip:
             mp = None  # that was our own SIP offer address, not the remote MediaProxy
+        direction = st.get('direction')
+        capture_id = '{}.{}'.format(st['call_id'], direction) if direction else st['call_id']
         params = {
-            'call_id': st['call_id'],
+            'call_id': capture_id,
+            'sip_call_id': st['call_id'],
+            'direction': direction,
             'client_ip': remote_ip, 'client_port': remote_port,
             'server_ip': local_ip, 'server_port': local_port,
             'janus_session': st['session'], 'janus_handle': hid,
@@ -1911,15 +1926,17 @@ class JanusEventReceiver(object):
         }
         self.registry.register(params)
         st['capturing'] = True
+        st['capture_id'] = capture_id
         log_line('janus-events: call STARTED call_id={} {}:{} <-> server:{} -> capturing'.format(
-            st['call_id'], remote_ip, remote_port, local_port))
+            capture_id, remote_ip, remote_port, local_port))
 
     def _stop(self, hid):
         st = self.handles.pop(hid, None)
         if st and st.get('capturing') and st.get('call_id'):
-            cap = self.registry.stop(st['call_id'])
+            capture_id = st.get('capture_id') or st['call_id']
+            cap = self.registry.stop(capture_id)
             log_line('janus-events: call ENDED call_id={} -> capture finalized in {}'.format(
-                st['call_id'], cap.dir if cap else '?'))
+                capture_id, cap.dir if cap else '?'))
 
     @staticmethod
     def _is_down(ev):
