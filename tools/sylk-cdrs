@@ -12,10 +12,23 @@ the legs of a call together, newest call first.
                                     playback, conference); combines with the above
   sylk-cdrs <call-id>               one call: every leg in full, with its QoS
   sylk-cdrs <call-id> --qos         ... and each leg's whole QoS summary
+  sylk-cdrs --live                  the calls in progress, redrawn every few seconds
+                                    (--interval), reconnecting when the connection breaks;
+                                    keys toggle the legs shown: i incoming, o outgoing,
+                                    w webrtc, c conference, e echo, p playback, a all, q quit
+  sylk-cdrs sylk.link [...]         any of the above, asking the SylkServer of a domain;
+                                    later without it: the domain last used
 
 Times are shown in this machine's time zone, or in UTC with --utc. --limit caps the number of legs
 shown (default 10), --json prints the rows as JSON, --export FILE writes them
 as CSV (one row per leg, without the QoS columns; - for stdout).
+
+On a node it reads Cassandra as configured in webrtcgateway.ini. From a
+workstation, give a domain: its SylkServer is found in DNS as the clients find
+it (TXT _sylkserver.<domain>) and asked through its admin web interface, with
+the admin credentials, asked for the first time. Both are kept in
+~/.config/sylkserver/<domain>/ (config.json, credentials.ini). Or --server URL.
+See sylk/adminclient.py.
 """
 import argparse
 import configparser
@@ -23,8 +36,16 @@ import csv
 import datetime
 import json
 import logging
+import contextlib
+import io
 import os
 import sys
+import time
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from sylk.adminclient import AdminError, add_arguments, from_options, is_domain
 
 logging.getLogger('cassandra').setLevel(logging.WARNING)
 
@@ -229,36 +250,126 @@ def export(rows, path):
         print(f'{len(rows)} leg(s) written to {path}', file=sys.stderr)
 
 
-def list_legs(session, options):
+def selection(options):
+    """(what is listed, whether only the calls in progress) for the options."""
     today = datetime.datetime.now(datetime.timezone.utc)
     history = bool(options.day or options.month or options.account)
     active = options.active or not (options.all or history)   # by default: the calls in progress
-    # Calls in progress are found by reading the partitions whole and filtering, then
-    # limiting: a long call is not among the newest legs. Otherwise the newest legs.
-    limit = '' if active else ' LIMIT %s'
     if options.account:
-        month = options.month or today.strftime('%Y-%m')
-        queries, what = [('SELECT * FROM call_records_by_account WHERE account = %s AND month = %s' + limit, [options.account, month])], f'{options.account} in {month}'
+        what = f'{options.account} in {options.month or today.strftime("%Y-%m")}'
     elif options.month:
-        queries, what = [('SELECT * FROM call_records_by_month WHERE month = %s' + limit, [options.month])], options.month
+        what = options.month
     elif options.day:
-        queries, what = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [options.day])], options.day
+        what = options.day
     else:
-        days = [today.strftime('%Y-%m-%d')]
+        what = 'in progress' if active else today.strftime('%Y-%m-%d')
+    return what, active
+
+
+class CassandraSource(object):
+    """The call records read from Cassandra directly, on a node."""
+
+    def __init__(self, config_directory):
+        try:
+            import cassandra.cluster  # noqa: F401
+        except ImportError:
+            sys.exit('The Cassandra driver (python3-cassandra) is not installed; from a workstation, give the domain (see --help)')
+        self.settings = cassandra_settings(config_directory)
+        self.cluster = self.session = None
+
+    def connect(self):
+        if self.session is None:
+            self.cluster, self.session = connect(*self.settings)
+
+    def close(self):
+        if self.cluster is not None:
+            self.cluster.shutdown()
+
+    def legs(self, options, active):
+        self.connect()
+        today = datetime.datetime.now(datetime.timezone.utc)
+        # Calls in progress are found by reading the partitions whole and filtering, then
+        # limiting: a long call is not among the newest legs. Otherwise the newest legs.
+        limit = '' if active else ' LIMIT %s'
+        if options.account:
+            month = options.month or today.strftime('%Y-%m')
+            queries = [('SELECT * FROM call_records_by_account WHERE account = %s AND month = %s' + limit, [options.account, month])]
+        elif options.month:
+            queries = [('SELECT * FROM call_records_by_month WHERE month = %s' + limit, [options.month])]
+        elif options.day:
+            queries = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [options.day])]
+        else:
+            days = [today.strftime('%Y-%m-%d')]
+            if active:
+                days.append((today - datetime.timedelta(days=1)).strftime('%Y-%m-%d'))    # calls in progress over midnight
+            queries = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [day]) for day in days]
+        from cassandra.query import SimpleStatement
+        rows = []
+        for query, args in queries:
+            statement = SimpleStatement(query, fetch_size=1000)
+            rows.extend(self.session.execute(statement, args + ([] if active else [options.limit])))
         if active:
-            days.append((today - datetime.timedelta(days=1)).strftime('%Y-%m-%d'))    # calls in progress over midnight
-        queries = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [day]) for day in days]
-        what = 'in progress' if active else days[0]
-    from cassandra.query import SimpleStatement
-    rows = []
-    for query, args in queries:
-        statement = SimpleStatement(query, fetch_size=1000)
-        rows.extend(session.execute(statement, args + ([] if active else [options.limit])))
-    if active:
-        rows = [row for row in rows if row.ended_at is None]
+            rows = [row for row in rows if row.ended_at is None]
+        if options.app:
+            rows = [row for row in rows if (row.app or '') == options.app]
+        return rows
+
+    def call(self, call_id):
+        self.connect()
+        return list(self.session.execute('SELECT * FROM call_records WHERE call_id = %s', [call_id]))
+
+
+class Row(object):
+    """A leg as the admin API answers it, read like a Cassandra row."""
+    TIMES = ('started_at', 'answered_at', 'ended_at')
+
+    def __init__(self, data):
+        data = dict(data)
+        for name in self.TIMES:
+            if data.get(name):
+                data[name] = datetime.datetime.fromisoformat(data[name])
+        if isinstance(data.get('qos_summary'), (dict, list)):
+            data['qos_summary'] = json.dumps(data['qos_summary'])
+        self.__dict__['_data'] = data
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return self._data.get(name)
+
+    def _asdict(self):
+        return dict(self._data)
+
+
+class AdminSource(object):
+    """The call records through the admin API of one SylkServer (from a workstation)."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def close(self):
+        pass
+
+    def legs(self, options, active):
+        answer = self.client.get('calls', scope='active' if active else 'all', day=options.day, month=options.month,
+                                 account=options.account, app=options.app, limit=options.limit)
+        if answer.get('error'):
+            raise AdminError(answer['error'])
+        return [Row(leg) for leg in answer.get('legs', [])]
+
+    def call(self, call_id):
+        answer = self.client.get('calls/' + urllib.parse.quote(call_id, safe=''))
+        if answer.get('error'):
+            raise AdminError(answer['error'])
+        return [Row(leg) for leg in answer.get('legs', [])]
+
+
+def list_legs(source, options, rows=None):
+    """The legs the options select (rows: already fetched ones, as --live passes them)."""
+    what, active = selection(options)
+    if rows is None:
+        rows = source.legs(options, active)
     options.active = active
-    if options.app:
-        rows = [row for row in rows if (row.app or '') == options.app]
     rows = sorted(rows, key=lambda row: row.started_at, reverse=True)[:options.limit]
     if options.export:
         export(sorted(rows, key=lambda row: (row.started_at, row.call_id)), options.export)
@@ -306,8 +417,8 @@ def list_legs(session, options):
             print(line(media_values))
 
 
-def show_call(session, call_id, options):
-    rows = sorted(session.execute('SELECT * FROM call_records WHERE call_id = %s', [call_id]), key=lambda row: row.started_at)
+def show_call(source, call_id, options):
+    rows = sorted(source.call(call_id), key=lambda row: row.started_at)
     if not rows:
         sys.exit(f'No call record with Call-ID {call_id}')
     if options.export:
@@ -352,39 +463,172 @@ def show_call(session, call_id, options):
             print('    QoS summary:\n' + '\n'.join('      ' + line for line in summary.splitlines()))
 
 
+LIVE_INTERVAL = 3       # seconds between two refreshes of --live
+LIVE_RETRY_MAX = 30     # the longest wait before reconnecting after a failure
+
+# --live keys: each toggles the legs of a direction or an application in and out
+LIVE_DIRECTIONS = (('i', 'incoming'), ('o', 'outgoing'))
+LIVE_APPS = (('w', 'webrtc'), ('c', 'conference'), ('e', 'echo'), ('p', 'playback'))
+
+
+class LiveFilter(object):
+    def __init__(self, app=None):
+        self.directions = {name for key, name in LIVE_DIRECTIONS}
+        self.apps = {app} if app else {name for key, name in LIVE_APPS}
+
+    def key(self, key):
+        """Toggle what key names; True when the filter changed."""
+        for keys, chosen in ((LIVE_DIRECTIONS, self.directions), (LIVE_APPS, self.apps)):
+            for letter, name in keys:
+                if key == letter:
+                    chosen.symmetric_difference_update({name})
+                    return True
+        if key == 'a':
+            self.__init__()
+            return True
+        return False
+
+    def keep(self, row):
+        # a leg without a direction or with an application not listed is shown with its peers on
+        direction_ok = row.direction not in dict(LIVE_DIRECTIONS).values() or row.direction in self.directions
+        app_ok = (row.app or '') not in dict(LIVE_APPS).values() or row.app in self.apps
+        return direction_ok and app_ok
+
+    def line(self):
+        """Two lines: what is shown and what is hidden, each with its key."""
+        items = [(letter, name, name in chosen) for keys, chosen in ((LIVE_DIRECTIONS, self.directions), (LIVE_APPS, self.apps)) for letter, name in keys]
+        visible = '  '.join(f'[{letter}] {name}' for letter, name, on in items if on) or '(nothing)'
+        hidden = '  '.join(f'[{letter}] {name}' for letter, name, on in items if not on) or '(none)'
+        return f'Visible: {visible}\nHidden:  {hidden}\n(press a key to toggle it, a shows all, q quits)'
+
+
+class Keys(object):
+    """Single key presses from the terminal, without Enter (cbreak mode); none when stdin is not a terminal."""
+
+    def __init__(self):
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.saved = None
+
+    def __enter__(self):
+        if self.fd is not None:
+            import termios
+            import tty
+            self.saved = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc):
+        if self.saved is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+    def wait(self, seconds):
+        """A key pressed within seconds, or None when they passed."""
+        if self.fd is None:
+            time.sleep(seconds)
+            return None
+        import select
+        ready, _, _ = select.select([self.fd], [], [], seconds)
+        return os.read(self.fd, 1).decode(errors='ignore').lower() if ready else None
+
+
+def live(source, options):
+    """The calls in progress, redrawn every --interval seconds until q or Ctrl-C; when the
+    server or Cassandra cannot be reached, retried with a growing delay. Keys toggle
+    the directions and applications shown (LIVE_DIRECTIONS, LIVE_APPS)."""
+    options.active, options.all = True, False
+    live_filter = LiveFilter(options.app)
+    options.app = None      # fetch every application: the filter is applied here, so a key needs no new query
+    tty = sys.stdout.isatty()
+    rows, status, delay = [], '', 0
+    with Keys() as keys:
+        fetch = True
+        while True:
+            if fetch:
+                try:
+                    rows = source.legs(options, True)
+                    delay = 0
+                    status = f'every {options.interval}s, Ctrl-C to stop'
+                except Exception as e:
+                    delay = min(LIVE_RETRY_MAX, max(options.interval, delay * 2 or 2))
+                    status = f'connection lost ({e}), retrying in {delay}s'
+                    if isinstance(source, CassandraSource) and not isinstance(e, AdminError):
+                        source.close()
+                        source.cluster = source.session = None
+            output = io.StringIO()
+            if not delay:
+                with contextlib.redirect_stdout(output):
+                    list_legs(source, options, [row for row in rows if live_filter.keep(row)])
+            sys.stdout.write('\033[H\033[2J' if tty else '\n')
+            sys.stdout.write(f'Live calls -- {status}\n{live_filter.line()}\n' + output.getvalue())
+            sys.stdout.flush()
+            deadline = time.time() + (delay or options.interval)
+            fetch = True
+            while True:
+                key = keys.wait(max(0, deadline - time.time()))
+                if key is None:
+                    break
+                if key == 'q':
+                    return
+                if live_filter.key(key):
+                    fetch = False   # redraw now, from the legs already fetched
+                    break
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Show the call detail records.', formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog=__doc__.split('\n\n', 1)[1])
     parser.add_argument('--config-dir', '--config-folder', dest='config_directory', default=DEFAULT_CONFIG_DIR, metavar='PATH',
                         help=f'the SylkServer config directory (default {DEFAULT_CONFIG_DIR})')
-    parser.add_argument('call_id', nargs='?', metavar='CALL-ID', help='show this call')
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--day', metavar='YYYY-MM-DD', help='the calls of a day (UTC; default today)')
-    selection.add_argument('--account', metavar='AOR', help="an account's calls")
+    parser.add_argument('target', nargs='*', metavar='[DOMAIN] [CALL-ID]', help='the domain whose SylkServer to ask (found in DNS), and/or a call to show')
+    selection_group = parser.add_mutually_exclusive_group()
+    selection_group.add_argument('--day', metavar='YYYY-MM-DD', help='the calls of a day (UTC; default today)')
+    selection_group.add_argument('--account', metavar='AOR', help="an account's calls")
     parser.add_argument('--month', metavar='YYYY-MM', help='the calls of a month, or with --account its month')
     parser.add_argument('--all', action='store_true', help="calls past and present (default: only those in progress)")
     parser.add_argument('--active', action='store_true', help='with --day, --month or --account: only calls still in progress')
+    parser.add_argument('--live', action='store_true', help='keep showing the calls in progress, refreshed, reconnecting when the connection breaks; keys toggle i(ncoming) o(utgoing) w(ebrtc) c(onference) e(cho) p(layback), a all, q quit')
+    parser.add_argument('--interval', type=int, default=LIVE_INTERVAL, metavar='SECONDS', help=f'with --live: seconds between refreshes (default {LIVE_INTERVAL})')
     parser.add_argument('--app', choices=('webrtc', 'echo', 'playback', 'conference'), help='only the legs of this application')
     parser.add_argument('--qos', action='store_true', help="with a Call-ID: each leg's whole QoS summary")
-    parser.add_argument('--limit', type=int, default=10, help='legs to show at most, the newest (default 10)')
+    parser.add_argument('--limit', type=int, default=None, help='legs to show at most, the newest (default 10, with --live 1000)')
     parser.add_argument('--utc', action='store_true', help="show the times in UTC (default: this machine's time zone)")
     parser.add_argument('--json', action='store_true', help='print the rows as JSON')
     parser.add_argument('--export', metavar='FILE', help='write the rows as CSV to FILE (- for stdout)')
+    parser.add_argument('--local', action='store_true', help='on a node: read Cassandra here, not the domain last used')
+    add_arguments(parser)
     options = parser.parse_args()
+    if len(options.target) > 2:
+        parser.error('at most a domain and a Call-ID')
+    domain = options.target[0] if options.target and (len(options.target) == 2 or is_domain(options.target[0])) else None
+    options.call_id = (options.target[1] if len(options.target) == 2 else None) if domain else (options.target[0] if options.target else None)
     USE_UTC = options.utc
     if options.day and options.month:
         parser.error('--day and --month go separately')
+    if options.live and (options.call_id or options.json or options.export or options.all):
+        parser.error('--live shows the calls in progress: not with a Call-ID, --all, --json or --export')
+    if options.limit is None:
+        options.limit = 1000 if options.live else 10
+    options.interval = max(1, options.interval)
 
+    # Ctrl-C anywhere, at a credentials prompt too: a new line and out, no traceback
     try:
-        import cassandra.cluster  # noqa: F401
-    except ImportError:
-        sys.exit('The Cassandra driver (python3-cassandra) is not installed')
-
-    cluster, session = connect(*cassandra_settings(options.config_directory))
-    try:
-        if options.call_id:
-            show_call(session, options.call_id, options)
-        else:
-            list_legs(session, options)
-    finally:
-        cluster.shutdown()
+        try:
+            client = None if options.local else from_options(options, domain)
+        except AdminError as e:
+            sys.exit(str(e))
+        source = AdminSource(client) if client is not None else CassandraSource(options.config_directory)
+        try:
+            if options.live:
+                live(source, options)
+            elif options.call_id:
+                show_call(source, options.call_id, options)
+            else:
+                list_legs(source, options)
+        except AdminError as e:
+            sys.exit(str(e))
+        finally:
+            source.close()
+    except (KeyboardInterrupt, EOFError):
+        print(file=sys.stderr)
+        sys.exit(130)
