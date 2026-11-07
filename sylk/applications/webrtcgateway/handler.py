@@ -3233,7 +3233,17 @@ class ConnectionHandler(object):
                         except Exception as e:
                             _room.log.warning('failed to forward invite-status event for {}: {}'.format(p_uri, e))
 
-                    SipFocusReferralHandler(focus_uri, participant_uri, base_session.account, room.log, status_callback=_status_cb).start()
+                    # Hint for the invitee: the room it is invited to through
+                    # the focus (audio and chat) also has video, over sylkrtc
+                    # (WebRTC, at the same room address).
+                    # The focus copies it into its INVITE as X-Video-Room; a
+                    # client that speaks sylkrtc offers to switch to it. Not
+                    # for telephone numbers.
+                    extra_params = {}
+                    if room.video and not _is_phone_uri(participant_uri):
+                        extra_params['video-room'] = 'sylkrtc'
+                    SipFocusReferralHandler(focus_uri, participant_uri, base_session.account, room.log, status_callback=_status_cb,
+                                            refer_to_extra_params=extra_params).start()
 
     def _RH_videoroom_remove(self, request):
         # Per-URI routing: send REFER ;method=BYE (RFC 4579) for SIP

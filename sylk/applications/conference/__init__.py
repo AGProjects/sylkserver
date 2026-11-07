@@ -71,6 +71,24 @@ def _parse_media_csv(value):
     return items or None
 
 
+_VIDEO_ROOM_PROTOCOLS = ('sylkrtc',)
+
+
+def _parse_video_room(value):
+    """The protocol of a Refer-To `video-room` parameter (how the room's
+    video is reached, e.g. `sylkrtc`), or None when absent or unknown (it
+    goes into a header of the INVITE as is)."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        try:
+            value = value.decode()
+        except Exception:
+            return None
+    value = str(value).strip().strip('"').strip().lower()
+    return value if value in _VIDEO_ROOM_PROTOCOLS else None
+
+
 def _refer_destination_eligible_for_eviction(refer_to_uri):
     """Decide whether a REFER ;method=INVITE target should be tagged
     for anti-fraud eviction tracking, based on the configured
@@ -1321,6 +1339,10 @@ class IncomingReferralHandler(object):
             except Exception:
                 media_param = None
         self.refer_media = _parse_media_csv(media_param) if media_param else None
+        # Optional `;video-room=sylkrtc` from the webrtcgateway: the same
+        # room has video over sylkrtc (WebRTC). Passed on to the invitee as
+        # X-Video-Room so it can offer to switch.
+        self.video_room = _parse_video_room(refer_params.get('video-room', None))
         self.session = None
         self.streams = []
         # Set when the referrer terminates the implicit REFER
@@ -1559,6 +1581,8 @@ class IncomingReferralHandler(object):
             extra_headers.append(Header.new(self._refer_headers.get('Referred-By')))
         else:
             extra_headers.append(Header('Referred-By', str(original_from_header.uri)))
+        if self.video_room is not None:
+            extra_headers.append(Header('X-Video-Room', self.video_room))
         route = notification.data.result[0]
         # Anti-fraud tag: record the inviter's AoR on the outgoing
         # session when the Refer-To target matches the configured
