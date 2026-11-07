@@ -3,6 +3,7 @@
 
 import datetime
 import json
+import os
 import urllib.parse
 
 from application.notification import IObserver, NotificationCenter
@@ -13,7 +14,7 @@ from twisted.web.client import Agent, readBody
 from twisted.web.http_headers import Headers
 from zope.interface import implementer
 
-from sylk.configuration import SIPConfig
+from sylk.configuration import ServerConfig, SIPConfig
 
 from .configuration import CassandraConfig, GeneralConfig
 from .logger import log
@@ -31,6 +32,16 @@ LIVE_INTERVAL = 10
 QOS_DELAY = 15
 QOS_RETRY_DELAY = 60
 QOS_ATTEMPTS = 3
+
+# The legs a node had in progress when it stopped without ending them (a crash,
+# a kill, Cassandra down at shutdown) are ended at its next start, as of the
+# last time it was alive: the mtime of HEARTBEAT_FILE, touched every
+# HEARTBEAT_INTERVAL seconds. The legs started in the last RECOVERY_DAYS days
+# are looked at.
+HEARTBEAT_FILE = 'call-records.alive'
+HEARTBEAT_INTERVAL = 30
+RECOVERY_DAYS = 7
+RECOVERY_REASON = 'server restarted'
 
 
 def _now():
@@ -100,6 +111,76 @@ class CallRecords(object, metaclass=Singleton):
     @property
     def enabled(self):
         return bool(CASSANDRA_MODULES_AVAILABLE and CassandraConfig.cluster_contact_points)
+
+    def __init__(self):
+        self._heartbeat = None
+
+    @property
+    def heartbeat_path(self):
+        return os.path.join(ServerConfig.spool_dir.normalized, HEARTBEAT_FILE)
+
+    def start(self):
+        """End the legs of this node a previous run left in progress, and start the heartbeat."""
+        if not self.enabled or self._heartbeat is not None:
+            return
+        path = self.heartbeat_path
+        try:
+            last_alive = datetime.datetime.fromtimestamp(os.stat(path).st_mtime, datetime.timezone.utc)
+        except OSError:
+            last_alive = None
+        self._recover(SIPConfig.local_ip.normalized, _now(), last_alive)
+        self._heartbeat = LoopingCall(self._beat)
+        self._heartbeat.start(HEARTBEAT_INTERVAL, now=True)
+
+    def stop(self):
+        if self._heartbeat is not None and self._heartbeat.running:
+            self._heartbeat.stop()
+        self._heartbeat = None
+        self._beat()
+
+    def _beat(self):
+        path = self.heartbeat_path
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'a'):
+                pass
+            os.utime(path)
+        except OSError as e:
+            log.warning(f'Could not touch {path}: {e}')
+
+    @run_in_cassandra_thread
+    def _recover(self, node, started, last_alive):
+        from .models.storage.cassandra import CallRecord, CallRecordByAccount, CallRecordByDay, CallRecordByMonth
+        from .storage import CassandraConnection
+        CassandraConnection()
+
+        def utc(value):
+            return value if value is None or value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
+        open_legs = []
+        for days_ago in range(RECOVERY_DAYS):
+            day = (started - datetime.timedelta(days=days_ago)).strftime('%Y-%m-%d')
+            open_legs.extend(row for row in CallRecordByDay.objects(day=day).limit(None)
+                             if row.node == node and row.ended_at is None and utc(row.started_at) < started)
+        if not open_legs:
+            return
+        how = f'last alive {last_alive.isoformat(timespec="seconds")}' if last_alive else 'no heartbeat: ended now'
+        log.info(f'[cdr] Ending {len(open_legs)} call leg(s) left in progress by the previous run of this node ({how})')
+        for row in open_legs:
+            started_at, answered_at = utc(row.started_at), utc(row.answered_at)
+            ended_at = max(value for value in (last_alive or started, started_at, answered_at) if value is not None)
+            values = dict(ended_at=ended_at, reason=RECOVERY_REASON)
+            if answered_at is not None:
+                values['duration'] = int((ended_at - answered_at).total_seconds())
+            month = row.started_at.strftime('%Y-%m')
+            try:
+                CallRecord.objects(call_id=row.call_id, leg=row.leg).update(**values)
+                CallRecordByDay.objects(day=row.day, started_at=row.started_at, call_id=row.call_id, leg=row.leg).update(**values)
+                CallRecordByMonth.objects(month=month, started_at=row.started_at, call_id=row.call_id, leg=row.leg).update(**values)
+                if row.account:
+                    CallRecordByAccount.objects(account=row.account, month=month, started_at=row.started_at, call_id=row.call_id, leg=row.leg).update(**values)
+                log.info(f'[cdr] Ended call leg {row.call_id} ({row.leg}) at {ended_at.isoformat(timespec="seconds")}: {RECOVERY_REASON}')
+            except Exception as e:
+                log.warning(f'[cdr] Could not end call leg {row.call_id} ({row.leg}): {cassandra_error(e)}')
 
     def save(self, leg):
         if not self.enabled:
