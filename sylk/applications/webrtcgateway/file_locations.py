@@ -59,10 +59,14 @@ RECONCILE_CHUNK_TIMEOUT = 60
 # at the latest 2 * filetransfer_expire_days after it was last modified.
 TTL_MARGIN = 86400
 
+# How long the per-node usage read from the location table is reused.
+USAGE_CACHE_TTL = 120
+
 
 class FileLocations(object, metaclass=Singleton):
     def __init__(self):
         self._claimed = set()   # the folders this node has written its location for since it started
+        self._usage = (0, None)  # (time, result) of the last usage() scan
 
     @property
     def enabled(self):
@@ -88,6 +92,42 @@ class FileLocations(object, metaclass=Singleton):
                 continue
             return {node.decode() if isinstance(node, bytes) else node for node in nodes}
         return set()
+
+    def usage(self):
+        """Deferred firing with {node: {'transfers', 'bytes', 'live'}} from the
+        location table: the transfers each node holds a copy of. Every live
+        node is listed, with zero transfers when the table names it nowhere.
+        A full table scan, cached for USAGE_CACHE_TTL seconds."""
+        ts, cached = self._usage
+        if cached is not None and time.time() - ts < USAGE_CACHE_TTL:
+            return defer.succeed(self._mark_live(cached))
+        deferred = defer.Deferred()
+
+        @run_in_cassandra_thread(deferred=deferred)
+        def scan():
+            from .models.storage.cassandra import FileTransferLocation
+            usage = {}
+            for row in FileTransferLocation.objects.all().only(['nodes', 'size']).limit(None):
+                for node in row.nodes or ():
+                    entry = usage.setdefault(node, {'transfers': 0, 'bytes': 0})
+                    entry['transfers'] += 1
+                    entry['bytes'] += row.size or 0
+            reactor.callFromThread(deferred.callback, usage)
+
+        def cache(usage):
+            self._usage = (time.time(), usage)
+            return self._mark_live(usage)
+
+        scan()
+        deferred.addCallback(cache)
+        return deferred
+
+    def _mark_live(self, usage):
+        live = self.live_nodes()
+        result = {node: dict(entry, live=node in live) for node, entry in usage.items()}
+        for node in live - set(usage):
+            result[node] = {'transfers': 0, 'bytes': 0, 'live': True}
+        return result
 
     def find(self, transfer_id, folders):
         """The location row of the transfer in one of folders (relative), or None.

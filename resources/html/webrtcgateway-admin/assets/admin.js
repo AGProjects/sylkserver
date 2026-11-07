@@ -363,6 +363,7 @@ function showDashboard(username) {
         <div class="stats-grid" id="mediaGrid">
           <div class="card stat"><div class="lbl">Loading…</div></div>
         </div>
+        <div id="mediaNodes"></div>
         <div class="card" style="padding:16px;margin-bottom:14px">
           <form onsubmit="return loadFileTransfers(event)" style="display:flex;gap:10px;align-items:center">
             <label for="ftAcctInput" style="font-size:13px;color:#64748b;white-space:nowrap">Account</label>
@@ -1358,6 +1359,39 @@ async function loadMedia() {
     ]);
   }).join('');
   $('mediaTotal').textContent = ok ? fmtBytes(total) + ' total' : '—';
+  mediaNodes(j);
+}
+
+// With SIP Thor, the transfers each node holds a copy of, from the
+// location table (the tiles above are this node's disk only).
+function mediaNodes(j) {
+  const el = $('mediaNodes');
+  if (!el) return;
+  if (!j.nodes && !j.nodes_error) { el.innerHTML = ''; return; }
+  if (j.nodes_error) {
+    el.innerHTML = `<div class="card" style="padding:16px;margin-bottom:14px"><span class="err">Could not read the file locations: ${esc(j.nodes_error)}</span></div>`;
+    return;
+  }
+  const nodes = Object.keys(j.nodes).sort();
+  const rows = nodes.map(n => {
+    const d = j.nodes[n];
+    const tags = [n === j.node ? 'this node' : null, d.live ? null : 'not in the SIP Thor network'].filter(Boolean).join(', ');
+    return `<tr>
+      <td class="mono" style="padding:6px 16px 6px 0">${esc(n)}${tags ? ` <span style="font-size:11px;color:${d.live ? '#64748b' : '#dc2626'}">(${esc(tags)})</span>` : ''}</td>
+      <td style="padding:6px 16px 6px 0;text-align:right">${d.transfers}</td>
+      <td style="padding:6px 0;text-align:right">${fmtBytes(d.bytes)}</td>
+    </tr>`;
+  }).join('');
+  el.innerHTML = `<div class="card" style="padding:16px;margin-bottom:14px">
+    <b style="font-size:14px">File transfers per node</b>
+    <table style="border-collapse:collapse;margin-top:8px;font-size:13px">
+      <thead><tr style="color:#64748b;font-size:12px;text-align:left">
+        <th style="padding:4px 16px 4px 0">Node</th><th style="padding:4px 16px 4px 0;text-align:right">Transfers</th><th style="padding:4px 0;text-align:right">Size</th>
+      </tr></thead>
+      <tbody>${rows || '<tr><td colspan="3" class="empty">No locations recorded.</td></tr>'}</tbody>
+    </table>
+    <div style="font-size:12px;color:#64748b;margin-top:6px">From the file location table in Cassandra, refreshed every two minutes. A transfer copied to several nodes counts on each.</div>
+  </div>`;
 }
 
 let ftFilters = { account: '', contact: '', type: '', sort: 'date', order: 'desc' };

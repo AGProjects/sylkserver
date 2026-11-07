@@ -1880,9 +1880,18 @@ class AdminWebHandler(object, metaclass=Singleton):
                 entry = dict(value) if ok else {'path': path, 'error': str(value.value)}
                 entry['note'] = note
                 out[key] = entry
-            if FileLocations().enabled:
-                out['node'] = FileLocations().node   # the sizes are this node's disk
-            return json.dumps(out)
+            if not FileLocations().enabled:
+                return json.dumps(out)
+            out['node'] = FileLocations().node   # the sizes are this node's disk
+
+            def nodes(usage):
+                out['nodes'] = usage
+                return json.dumps(out)
+
+            def nodes_failed(failure):
+                out['nodes_error'] = str(failure.value)
+                return json.dumps(out)
+            return FileLocations().usage().addCallbacks(nodes, nodes_failed)
         dl.addCallback(assemble)
         return dl
 
