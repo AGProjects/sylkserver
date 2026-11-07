@@ -1623,7 +1623,11 @@ class Room(object):
         # the same resolver the mute path uses, so SIP and HTTP moderation
         # disambiguate devices identically.
         if participant_id:
-            session, _audio_stream = self._find_audio_session(participant_id)
+            # any session bearing the token, not only one with audio: a chat-only leg (Blink's MSRP
+            # chat to the focus, the WebRTC gateway's chat leg) is a device too
+            session = next((session for session in self.sessions if getattr(session, '_sylk_participant_id', None) == participant_id), None)
+            if session is None:
+                session, _audio_stream = self._find_audio_session(participant_id)
             if session is None:
                 log.info('Room %s - terminate_sessions: no session matched participant_id %s' % (self.name, participant_id))
                 return

@@ -1370,6 +1370,15 @@ class IncomingReferralHandler(object):
             # versions deliver parameter values as bytes; decode defensively.
             refer_params = self._refer_headers.get('Refer-To').parameters
             pid_param = refer_params.get('participant_id', None)
+            if not pid_param:
+                # or as a parameter of the Refer-To URI, <sip:user@host;participant_id=...>;method=BYE,
+                # what a client whose SIP stack cannot set header parameters on Refer-To sends (sipsimple)
+                uri_params = getattr(self.refer_to_uri, 'parameters', None) or {}
+                pid_param = uri_params.get('participant_id', None)
+                if pid_param:
+                    parameters = dict(uri_params)
+                    parameters.pop('participant_id', None)
+                    self.refer_to_uri = SIPURI(user=self.refer_to_uri.user, host=self.refer_to_uri.host, port=self.refer_to_uri.port, parameters=parameters, secure=self.refer_to_uri.secure)
             if isinstance(pid_param, bytes):
                 try:
                     pid_param = pid_param.decode()
