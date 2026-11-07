@@ -68,6 +68,7 @@ from .sip_backends import SIPBackendError, get_backend_class
 from .sip_handlers import MessageHandler, log_uri
 from .storage import CassandraMessageStorage, MessageStorage, TokenStorage, storage_errback
 from .videoroom_home import VideoroomHomes, VideoroomRelay
+from .cdr import CallLeg, CallRecords
 
 
 _SIP_URI_RE = re.compile(r'^sips?:[^\s@]+@[^\s@]+$')
@@ -299,10 +300,11 @@ class SIPSessionInfo(object):
         self.call_id = None            # SIP Call-ID, learned from the first event that carries it
         self.created = time.time()     # wall-clock creation time (admin UI shows it as session duration)
         self.media = []                # negotiated media types ('audio', 'video'), updated from SDP
-        self.media_ports = {}          # media type -> far-end RTP endpoint 'ip:port'
+        self.media_ports = {}          # media type -> RTP endpoint 'ip:port' of the SDP relayed to the client: Janus's (the server is always in the media path)
         self.slow_download = False
         self.slow_upload = False
         self.call_link = None          # dict(account, id, name, display_name) when calling a temporary call link
+        self.cdr = None                # type: Optional[CallLeg]  # its call detail record, see cdr.py
         self._message_queue = deque()
 
     def update_media(self, sdp, remote=False):
@@ -395,6 +397,7 @@ class VideoroomSessionInfo(object):
         self.slow_download = False
         self.slow_upload = False
         self.feeds = PublisherFeedContainer()  # keeps references to all the other participant's publisher feeds that we subscribed to
+        self.cdr = None                   # type: Optional[CallLeg]  # a participant's call detail record (not an extra video's), see cdr.py
 
     def init_publisher(self, account, room):
         self.type = 'publisher'
@@ -1559,11 +1562,14 @@ class ConnectionHandler(object):
                 notification_center = NotificationCenter()
                 notification_center.remove_observer(self, sender=account_info.id)
             for session in self.sip_sessions:
+                self._cdr_ended(session, 'client disconnected')
                 if session.backend is not None:
                     session.backend.connection_lost()
             for backend in self.sip_backends.values():
                 backend.connection_lost()
             for session in self.videoroom_sessions:
+                if session.cdr is not None:
+                    CallRecords().ended(session.cdr, 'client disconnected')
                 if session.janus_handle is not None:
                     self.janus.set_event_handler(session.janus_handle.id, None)
                 if session.chat_handler is not None:
@@ -1621,6 +1627,7 @@ class ConnectionHandler(object):
             return
 
         if session in self.sip_sessions:
+            self._cdr_ended(session, 'ended')   # when it ended without a termination (no-op after one)
             self.sip_sessions.remove(session)
             session.backend.cleanup()
 
@@ -1644,6 +1651,8 @@ class ConnectionHandler(object):
                 if session.parent_feed is None:
                     notification_center = NotificationCenter()
                     notification_center.remove_observer(self, sender=session.chat_handler)
+                if session.cdr is not None:
+                    CallRecords().ended(session.cdr, 'left')    # no-op when it already ended otherwise
                 session.room.discard(session)
                 session.feeds.clear()
                 session.janus_handle.detach()
@@ -2740,6 +2749,8 @@ class ConnectionHandler(object):
         session_info.backend = account_info.sip_backend.backend.create_outgoing_session(account_info, session_info, target, request.sdp, extra_headers)
         session_info.init_outgoing(account_info, request.uri)
         session_info.update_media(request.sdp)
+        session_info.cdr = self._call_leg(session_info, account_info)
+        self._cdr_save(session_info)   # with its Call-ID already when the backend chose it (Janus)
         Metrics().increment('sessions')
         Metrics().increment('sessions_video' if 'video' in session_info.media else 'sessions_audio')
         self.sip_sessions.add(session_info)
@@ -3007,6 +3018,16 @@ class ConnectionHandler(object):
             notification_center = NotificationCenter()
             notification_center.add_observer(self, sender=videoroom_session.chat_handler)
             videoroom_session.chat_handler.start()
+            # its call detail record, keyed by the Call-ID of that chat leg once it is known
+            leg = CallLeg('videoroom', videoroom_session.id, 'outgoing', account_info.id, request.uri, room=request.uri)
+            leg.client_ip, leg.client_port = self._client_addr()
+            leg.client_ip = leg.client_ip or None
+            leg.user_agent = account_info.user_agent
+            leg.relayed_by = self.relayed_by
+            leg.media = {media for media in ('audio', 'video') if 'm={}'.format(media) in (request.sdp or '')}
+            leg.encryption = {medium: 'DTLS' for medium in leg.media}    # WebRTC: DTLS-SRTP to Janus
+            videoroom_session.cdr = leg
+            CallRecords().save(leg)
 
         self.send(sylkrtc.VideoroomSessionProgressEvent(session=videoroom_session.id))
 
@@ -3018,6 +3039,8 @@ class ConnectionHandler(object):
         session, reason = data
         if session not in self.videoroom_sessions:
             return
+        if session.cdr is not None:
+            CallRecords().ended(session.cdr, reason)
         try:
             session.janus_handle.leave()    # Janus answers 'leaving ok', which cleans up the session and its feeds
         except Exception as e:
@@ -3741,6 +3764,9 @@ class ConnectionHandler(object):
         # and the init_incoming() data already set
         headers = {'headers': headers} if headers else {}
         self.sip_sessions.add(session_info)
+        session_info.call_id = session_info.call_id or call_id
+        session_info.cdr = self._call_leg(session_info, account_info)
+        self._cdr_save(session_info)
         Metrics().increment('sessions')
         Metrics().increment('sessions_video' if 'video' in session_info.media else 'sessions_audio')
         self.send(sylkrtc.AccountIncomingSessionEvent(account=account_info.id, session=session_info.id, originator=originator, sdp=sdp, call_id=call_id, **headers))
@@ -3784,6 +3810,47 @@ class ConnectionHandler(object):
         self.send(sylkrtc.AccountMissedSessionEvent(account=account_info.id, originator=originator))
         self.log.info('missed incoming call from {originator.uri}'.format(originator=originator))
 
+    def _call_leg(self, session_info, account_info):
+        remote = session_info.remote_identity
+        leg = CallLeg('call', session_info.id, session_info.direction, account_info.id,
+                      _aor_text(remote.uri) if remote is not None else None, remote.display_name if remote is not None else None)
+        leg.client_ip, leg.client_port = self._client_addr()
+        leg.client_ip = leg.client_ip or None
+        leg.user_agent = account_info.user_agent
+        try:
+            leg.sip_backend = account_info.sip_backend.backend.name
+        except AttributeError:
+            pass
+        if session_info.call_link:
+            leg.call_link = '{id} ({name}) of {account}'.format(**session_info.call_link)
+        return leg
+
+    @staticmethod
+    def _cdr_sync(session_info):
+        leg = session_info.cdr
+        if leg is None:
+            return None
+        leg.call_id = leg.call_id or session_info.call_id
+        leg.media = set(session_info.media or ())
+        leg.remote_rtp = dict(session_info.media_ports or {})
+        leg.encryption = {medium: 'DTLS' for medium in leg.media if medium in ('audio', 'video')}   # WebRTC: DTLS-SRTP to Janus
+        return leg
+
+    def _cdr_save(self, session_info):
+        leg = self._cdr_sync(session_info)
+        if leg is not None:
+            CallRecords().save(leg)
+
+    def _cdr_answered(self, session_info):
+        leg = self._cdr_sync(session_info)
+        if leg is not None:
+            CallRecords().answered(leg)
+
+    def _cdr_ended(self, session_info, reason=None, status=None):
+        leg = self._cdr_sync(session_info)
+        if leg is not None:
+            CallRecords().ended(leg, reason, status)
+
     def sip_session_calling(self, session_info):
         session_info.state = 'progress'
         self.send(sylkrtc.SessionProgressEvent(session=session_info.id))
@@ -3797,6 +3864,8 @@ class ConnectionHandler(object):
 
     def sip_session_early_media(self, session_info, sdp, call_id=None):
         session_info.state = 'early_media'
+        session_info.call_id = session_info.call_id or call_id
+        self._cdr_save(session_info)
         self.log.info('{session.direction} session {session.id} has early media'.format(session=session_info))
         self.send(sylkrtc.SessionEarlyMediaEvent(session=session_info.id, sdp=sdp, call_id=call_id))
         self.log.debug('{session.direction} session {session.id} state: {session.state}'.format(session=session_info))
@@ -3818,6 +3887,11 @@ class ConnectionHandler(object):
                 self.log.info('{session.direction} session {session.id} update completed without JSEP (was {prev})'.format(
                     session=session_info, prev=previous_state))
             return
+
+        session_info.call_id = session_info.call_id or call_id
+        if session_info.direction == 'outgoing' and sdp is not None:
+            session_info.update_media(sdp, remote=True)
+        self._cdr_answered(session_info)
 
         if session_info.state == 'established':
             # 'established' is the winning state and must not regress.
@@ -3903,6 +3977,7 @@ class ConnectionHandler(object):
         if session_info.state == 'terminated':
             return
         session_info.state = 'terminated'
+        self._cdr_ended(session_info, reason, code)
         self.send(sylkrtc.SessionTerminatedEvent(session=session_info.id, reason=reason, call_id=session_info.call_id))
         if code is None:
             self.log.info('{session.direction} session {session.id} terminated ({reason})'.format(session=session_info, reason=reason))
@@ -4296,6 +4371,8 @@ class ConnectionHandler(object):
         room = videoroom_session.room
         assert event.jsep is not None
         self.send(sylkrtc.VideoroomSessionAcceptedEvent(session=videoroom_session.id, sdp=event.jsep.sdp, audio=room.audio, video=room.video, duration=room.duration))
+        if videoroom_session.cdr is not None:
+            CallRecords().answered(videoroom_session.cdr)
         # send information about existing publishers
         publishers = []
         for publisher in data.publishers:  # type: janus.VideoroomPublisher
@@ -4856,6 +4933,10 @@ class VideoroomChatHandler(object):
 
     def _NH_SIPSessionDidStart(self, notification):
         sess = self.sip_session
+        leg = self.sylk_session.cdr
+        if leg is not None and leg.call_id is None and getattr(sess, 'call_id', None):
+            leg.call_id = sess.call_id      # the participant's videoroom leg goes by its chat leg's Call-ID
+            CallRecords().save(leg)
         remote_focus = getattr(sess, 'remote_focus', False)
         remote_identity = getattr(sess, 'remote_identity', None)
         self.room.log.info(

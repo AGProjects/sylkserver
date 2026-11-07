@@ -298,6 +298,10 @@ class GeneralConfig(ConfigSection):
     # certificate of that node is verified against [WebServer] hostname with
     # the system trust store (see file_proxy.py).
     filetransfer_proxy_verify_tls = False
+    # The sylk-qos-server of this node (its localhost listener). When set, the
+    # QoS summary of an answered call is added to its call detail record.
+    qos_server_url = ConfigSetting(type=str, value=None)     # e.g. http://127.0.0.1:9809
+    qos_server_token = ConfigSetting(type=str, value=None)   # its auth_token, when it has one
     # SIP signalling backend for the accounts of WebRTC clients: 'janus' (the
     # Janus SIP plugin) or 'sipsimple' (SylkServer's own SIP stack, with Janus
     # NoSIP for the media). sip_backend_accounts selects a different backend

@@ -128,3 +128,76 @@ class FileTransferLocation(Model):
     content_type     = columns.Text(required=False)
     hash             = columns.Text(required=False)
     created_at       = columns.DateTime(required=False)
+
+
+class _CallRecordColumns(Model):
+    # The columns every call record table has besides its keys: one row per
+    # leg of a call (per node, per device that took part), see cdr.py.
+    __abstract__     = True
+    __options__      = {'default_time_to_live': '31536000',
+                        'gc_grace_seconds': '345600'}
+    node             = columns.Text()                          # SIP Thor IP of the node that handled the leg
+    kind             = columns.Text()                          # call / videoroom / conference / chat / bridge
+    app              = columns.Text(required=False)            # the SylkServer application: webrtc / echo / playback / conference
+    direction        = columns.Text(required=False)            # incoming / outgoing
+    remote           = columns.Text(required=False)            # the other party (AoR)
+    remote_display   = columns.Text(required=False)
+    room             = columns.Text(required=False)            # conference / video room URI
+    answered_at      = columns.DateTime(required=False)
+    ended_at         = columns.DateTime(required=False)
+    duration         = columns.Integer(required=False)         # seconds from answer to end
+    status           = columns.Integer(required=False)         # SIP status code it ended with, when it came from SIP
+    reason           = columns.Text(required=False)
+    media            = columns.Set(columns.Text, required=False)
+    remote_rtp       = columns.Map(columns.Text, columns.Text, required=False)  # media -> RTP ip:port: Janus's for a webrtc leg, the caller's for a SIP session leg
+    local_rtp        = columns.Map(columns.Text, columns.Text, required=False)  # media -> this server's RTP ip:port, for a SIP session leg
+    encryption       = columns.Map(columns.Text, columns.Text, required=False)  # media -> DTLS / SDES / ZRTP; absent: not encrypted
+    loss_pct         = columns.Map(columns.Text, columns.Float, required=False) # media -> % of the packets lost on receive (SIP session legs, updated during the call)
+    client_ip        = columns.Text(required=False)
+    user_agent       = columns.Text(required=False)
+    relayed_by       = columns.Text(required=False)            # the node relaying the client's video room requests
+    sip_backend      = columns.Text(required=False)
+    call_link        = columns.Text(required=False)
+    # from the sylk-qos-server of the node, when it captured the leg
+    qos_evaluation   = columns.Text(required=False)            # ok / ...
+    qos_media_ok     = columns.Boolean(required=False)
+    qos_loss_pct     = columns.Float(required=False)
+    qos_packets_in   = columns.BigInt(required=False)          # client -> server
+    qos_packets_out  = columns.BigInt(required=False)          # server -> client
+    qos_conclusion   = columns.Text(required=False)
+
+
+class CallRecord(_CallRecordColumns):
+    __table_name__   = 'call_records'
+    call_id          = columns.Text(partition_key=True)
+    leg              = columns.Text(primary_key=True)          # <node>/<kind>/<direction>/<account>/<client ip:port>
+    account          = columns.Text(required=False)
+    started_at       = columns.DateTime()
+    qos_summary      = columns.Text(required=False)            # the QoS server's whole summary.json (only here: the listing tables keep rows small)
+
+
+class CallRecordByAccount(_CallRecordColumns):
+    __table_name__   = 'call_records_by_account'
+    account          = columns.Text(partition_key=True)
+    month            = columns.Text(partition_key=True)        # YYYY-MM (UTC) of started_at
+    started_at       = columns.DateTime(primary_key=True, clustering_order='DESC')
+    call_id          = columns.Text(primary_key=True)
+    leg              = columns.Text(primary_key=True)
+
+
+class CallRecordByMonth(_CallRecordColumns):
+    __table_name__   = 'call_records_by_month'
+    month            = columns.Text(partition_key=True)        # YYYY-MM (UTC) of started_at
+    started_at       = columns.DateTime(primary_key=True, clustering_order='DESC')
+    call_id          = columns.Text(primary_key=True)
+    leg              = columns.Text(primary_key=True)
+    account          = columns.Text(required=False)
+
+
+class CallRecordByDay(_CallRecordColumns):
+    __table_name__   = 'call_records_by_day'
+    day              = columns.Text(partition_key=True)        # YYYY-MM-DD (UTC) of started_at
+    started_at       = columns.DateTime(primary_key=True, clustering_order='DESC')
+    call_id          = columns.Text(primary_key=True)
+    leg              = columns.Text(primary_key=True)
+    account          = columns.Text(required=False)

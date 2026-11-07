@@ -344,7 +344,7 @@ class SIPPluginHandle(JanusPluginHandle):
     def unregister(self):
         self.message(janus.SIPUnregister())
 
-    def call(self, account, uri, sdp, headers=None, proxy=None):
+    def call(self, account, uri, sdp, headers=None, proxy=None, call_id=None):
         headers = {'headers': headers} if headers is not None else {}
 
         force_tcp = False
@@ -352,6 +352,8 @@ class SIPPluginHandle(JanusPluginHandle):
             force_tcp = True
 
         call_kwargs = dict(uri=uri, **headers)
+        if call_id:
+            call_kwargs['call_id'] = call_id
         if not _is_pstn_uri(uri):
             call_kwargs['srtp'] = 'sdes_optional'
 

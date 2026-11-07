@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Show the call detail records (docs/CALL-RECORDS.md): one line per leg,
+the legs of a call together, newest call first.
+
+  sylk-cdrs                         the calls in progress
+  sylk-cdrs --all                   today's calls, past and present
+  sylk-cdrs --day 2026-11-07        the calls of a day
+  sylk-cdrs --month 2026-11         the calls of a month
+  sylk-cdrs --account ag@sylk.link  an account's calls this month (--month for another)
+  sylk-cdrs --day ... --active      with --day, --month or --account: only those in progress
+  sylk-cdrs --app conference        only the legs of an application (webrtc, echo,
+                                    playback, conference); combines with the above
+  sylk-cdrs <call-id>               one call: every leg in full, with its QoS
+  sylk-cdrs <call-id> --qos         ... and each leg's whole QoS summary
+
+Times are shown in this machine's time zone, or in UTC with --utc. --limit caps the number of legs
+shown (default 10), --json prints the rows as JSON, --export FILE writes them
+as CSV (one row per leg, without the QoS columns; - for stdout).
+"""
+import argparse
+import configparser
+import csv
+import datetime
+import json
+import logging
+import os
+import sys
+
+logging.getLogger('cassandra').setLevel(logging.WARNING)
+
+DEFAULT_CONFIG_DIR = '/etc/sylkserver'
+
+
+def cassandra_settings(config_dir):
+    """[Cassandra] of webrtcgateway.ini, read as text: no SylkServer import, no log files opened."""
+    path = os.path.join(config_dir, 'webrtcgateway.ini')
+    parser = configparser.ConfigParser(inline_comment_prefixes=(';', '#'), strict=False)
+    if not parser.read(path):
+        sys.exit(f'Cannot read {path}')
+    if not parser.has_section('Cassandra'):
+        sys.exit(f'No [Cassandra] section in {path}: call records need the Cassandra backend')
+    points = parser.get('Cassandra', 'cluster_contact_points', fallback='')
+    keyspace = parser.get('Cassandra', 'keyspace', fallback='').strip()
+    points = [point.strip() for point in points.replace(',', ' ').split() if point.strip()]
+    if not points or not keyspace:
+        sys.exit(f'cluster_contact_points and keyspace must be set in [Cassandra] of {path}')
+    return points, keyspace
+
+
+def connect(points, keyspace):
+    from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile, NoHostAvailable
+    from cassandra.policies import DCAwareRoundRobinPolicy
+    profile = ExecutionProfile(load_balancing_policy=DCAwareRoundRobinPolicy(), request_timeout=60)
+    cluster = Cluster(points, protocol_version=4, execution_profiles={EXEC_PROFILE_DEFAULT: profile})
+    try:
+        session = cluster.connect(keyspace)
+    except NoHostAvailable as e:
+        sys.exit(f'Cannot connect to Cassandra: {e}')
+    return cluster, session
+
+
+# --utc: show the times in UTC instead of this machine's time zone
+USE_UTC = False
+
+
+def local(value):
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value.astimezone(datetime.timezone.utc) if USE_UTC else value.astimezone()
+
+
+def clock():
+    """'Server time 2026-11-07 12:15:03 UTC (+0000)': the time zone the listing is in."""
+    now = datetime.datetime.now(datetime.timezone.utc) if USE_UTC else datetime.datetime.now().astimezone()
+    return 'Server time {} {} ({}), all times below in this zone'.format(now.strftime('%Y-%m-%d %H:%M:%S'), now.tzname(), now.strftime('%z'))
+
+
+def when(value):
+    value = local(value)
+    return value.strftime('%Y-%m-%d %H:%M:%S') if value else ''
+
+
+def length(seconds):
+    if seconds is None:
+        return ''
+    seconds = int(seconds)
+    if seconds < 3600:
+        return f'{seconds // 60}m{seconds % 60:02d}s'
+    return f'{seconds // 3600}h{seconds % 3600 // 60:02d}m'
+
+
+def duration(row):
+    """Answer to end; for a leg answered and still in progress, answer to now, with a '+'."""
+    if row.duration is not None:
+        return length(row.duration)
+    if row.answered_at is not None and row.ended_at is None:
+        answered = row.answered_at if row.answered_at.tzinfo else row.answered_at.replace(tzinfo=datetime.timezone.utc)
+        return length(max(0, (datetime.datetime.now(datetime.timezone.utc) - answered).total_seconds())) + '+'
+    return ''
+
+
+def outcome(row):
+    if row.ended_at is None:
+        return 'in progress'
+    if row.answered_at is not None:
+        return 'answered'
+    text = ' '.join(str(part) for part in (row.status, row.reason) if part)
+    return text or 'not answered'
+
+
+def reason(row):
+    """The reason without the status code it often starts with ('480 User not online')."""
+    if row.ended_at is None:
+        return 'in progress'
+    text = (row.reason or '').strip()
+    if row.status is not None and text.startswith(str(row.status)):
+        text = text[len(str(row.status)):].strip()
+    if not text:
+        text = 'answered' if row.answered_at else 'not answered'
+    return text
+
+
+LOSS_SHOWN = 0.3     # % of packets lost from which the listing shows it
+
+
+def client_name(user_agent, width=36):
+    """A user agent in a few words: the application part of 'SylkRTC (...) - Blink Desktop 4.1.0',
+    cut to the width of a Call-ID."""
+    text = (user_agent or '').strip()
+    if ' - ' in text:
+        text = text.rsplit(' - ', 1)[1].strip()
+    return text if len(text) <= width else text[:width - 1] + '…'
+
+
+def media_sides(row):
+    """[(medium, its encryption, the account side's endpoint, the other side's, its loss)], one per medium.
+    A SIP session leg (echo, playback, conference): the caller's RTP, this server's.
+    A webrtc leg: the client's address (the server is always in the media path), Janus's RTP."""
+    remote_rtp = dict(row.remote_rtp or {})
+    local_rtp = dict(getattr(row, 'local_rtp', None) or {})     # tables not altered yet have no such columns
+    encryption = dict(getattr(row, 'encryption', None) or {})
+    loss = dict(getattr(row, 'loss_pct', None) or {})
+    media = sorted(set(row.media or []) | set(remote_rtp) | set(local_rtp))
+
+    def lost(medium):
+        # below LOSS_SHOWN it is noise: left out of the listing (the single-call view shows any)
+        return f'{loss[medium]:.1f}% lost' if loss.get(medium, 0) > LOSS_SHOWN else ''
+    if row.app == 'webrtc':
+        return [(medium, encryption.get(medium, ''), row.client_ip or '', remote_rtp.get(medium, ''), lost(medium)) for medium in media]
+    return [(medium, encryption.get(medium, ''), remote_rtp.get(medium, ''), local_rtp.get(medium, ''), lost(medium)) for medium in media]
+
+
+def media_line(row):
+    """'audio caller RTP 1.2.3.4:5000, video ...': each medium with its RTP endpoint when known
+    (the Janus one for a webrtc leg, the caller's for a SIP session leg)."""
+    rtp = dict(row.remote_rtp or {})
+    side = 'server' if row.app == 'webrtc' else 'caller'
+    parts = []
+    for medium in sorted(set(row.media or []) | set(rtp)):
+        parts.append(f'{medium} {side} RTP {rtp[medium]}' if medium in rtp else medium)
+    return ', '.join(parts)
+
+
+def qos(row):
+    if not row.qos_evaluation and row.qos_loss_pct is None:
+        return ''
+    loss = f' {row.qos_loss_pct:.1f}% loss' if row.qos_loss_pct is not None else ''
+    return f'{row.qos_evaluation or "?"}{loss}'
+
+
+def table(rows, headers):
+    widths = [max(len(str(value)) for value in column) for column in zip(headers, *rows)]
+    for row in [headers] + rows:
+        print('  '.join(str(value).ljust(width) for value, width in zip(row, widths)).rstrip())
+
+
+def is_collection(value):
+    """A set or list column: the driver returns its own types (SortedSet), not Python sets."""
+    return not isinstance(value, (str, bytes, dict)) and not hasattr(value, 'items') and hasattr(value, '__iter__')
+
+
+def as_dict(row):
+    data = row._asdict()
+    for name, value in data.items():
+        if isinstance(value, datetime.datetime):
+            data[name] = local(value).isoformat()
+        elif hasattr(value, 'items'):
+            data[name] = dict(value)
+        elif is_collection(value):
+            data[name] = sorted(value)
+    if data.get('qos_summary'):
+        try:
+            data['qos_summary'] = json.loads(data['qos_summary'])
+        except ValueError:
+            pass
+    return data
+
+
+CSV_COLUMNS = ['call_id', 'started_at', 'answered_at', 'ended_at', 'duration', 'app', 'kind', 'direction', 'account',
+               'remote', 'remote_display', 'node', 'status', 'reason', 'media', 'encryption', 'loss_pct', 'remote_rtp', 'local_rtp', 'client_ip', 'user_agent',
+               'sip_backend', 'call_link', 'room', 'relayed_by', 'leg']
+
+
+def export(rows, path):
+    """The legs as CSV: times in this machine's zone (ISO 8601), sets as a+b, maps as k=v;k=v."""
+    def cell(value):
+        if value is None:
+            return ''
+        if isinstance(value, datetime.datetime):
+            return local(value).isoformat(timespec='seconds')
+        if hasattr(value, 'items'):
+            return ';'.join('{}={}'.format(key, item) for key, item in sorted(value.items()))
+        if is_collection(value):
+            return '+'.join(sorted(str(item) for item in value))
+        return value
+    handle = sys.stdout if path == '-' else open(path, 'w', newline='')
+    try:
+        writer = csv.writer(handle)
+        writer.writerow(CSV_COLUMNS)
+        for row in rows:
+            data = row._asdict()
+            writer.writerow([cell(data.get(name)) for name in CSV_COLUMNS])
+    finally:
+        if handle is not sys.stdout:
+            handle.close()
+    if path != '-':
+        print(f'{len(rows)} leg(s) written to {path}', file=sys.stderr)
+
+
+def list_legs(session, options):
+    today = datetime.datetime.now(datetime.timezone.utc)
+    history = bool(options.day or options.month or options.account)
+    active = options.active or not (options.all or history)   # by default: the calls in progress
+    # Calls in progress are found by reading the partitions whole and filtering, then
+    # limiting: a long call is not among the newest legs. Otherwise the newest legs.
+    limit = '' if active else ' LIMIT %s'
+    if options.account:
+        month = options.month or today.strftime('%Y-%m')
+        queries, what = [('SELECT * FROM call_records_by_account WHERE account = %s AND month = %s' + limit, [options.account, month])], f'{options.account} in {month}'
+    elif options.month:
+        queries, what = [('SELECT * FROM call_records_by_month WHERE month = %s' + limit, [options.month])], options.month
+    elif options.day:
+        queries, what = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [options.day])], options.day
+    else:
+        days = [today.strftime('%Y-%m-%d')]
+        if active:
+            days.append((today - datetime.timedelta(days=1)).strftime('%Y-%m-%d'))    # calls in progress over midnight
+        queries = [('SELECT * FROM call_records_by_day WHERE day = %s' + limit, [day]) for day in days]
+        what = 'in progress' if active else days[0]
+    from cassandra.query import SimpleStatement
+    rows = []
+    for query, args in queries:
+        statement = SimpleStatement(query, fetch_size=1000)
+        rows.extend(session.execute(statement, args + ([] if active else [options.limit])))
+    if active:
+        rows = [row for row in rows if row.ended_at is None]
+    options.active = active
+    if options.app:
+        rows = [row for row in rows if (row.app or '') == options.app]
+    rows = sorted(rows, key=lambda row: row.started_at, reverse=True)[:options.limit]
+    if options.export:
+        export(sorted(rows, key=lambda row: (row.started_at, row.call_id)), options.export)
+        return
+    if options.json:
+        print(json.dumps([as_dict(row) for row in rows], indent=2))
+        return
+    # the legs of a call together, ordered by when the call started (its first leg), newest first
+    calls = {}
+    for row in rows:
+        calls.setdefault(row.call_id, []).append(row)
+    ordered = sorted(calls.values(), key=lambda legs: min(leg.started_at for leg in legs), reverse=True)
+    legs = [row for group in ordered for row in sorted(group, key=lambda leg: leg.started_at)]
+    print(clock())
+    print(f'{len(calls)} call(s), {len(rows)} leg(s): {what}' + (' (in progress only)' if options.active and what != 'in progress' else '') +
+          (f' (app {options.app} only)' if options.app else '') +
+          (f' -- limited to {options.limit} legs, use --limit' if len(rows) >= options.limit else '') + '\n')
+    if not legs:
+        return
+    # per leg: the call, then one line per medium -- the node under STARTED,
+    # the client's user agent under CALL-ID, its encryption under APP, the medium under LEG, each side's RTP under
+    # ACCOUNT and REMOTE, its packet loss under DURATION, kind and QoS under REASON
+    headers = ['STARTED', 'CALL-ID', 'APP', 'LEG', 'ACCOUNT', 'REMOTE', 'DURATION', 'CODE', 'REASON']
+    first = [[when(row.started_at), row.call_id, row.app or '', row.direction or row.kind, row.account or '', row.remote or '',
+              duration(row), row.status if row.status is not None else '', reason(row)] for row in legs]
+    second = []     # per leg: one line per medium, the node and the extras on the first
+    for row in legs:
+        extra = ', '.join(part for part in (row.kind if row.kind != 'call' else '', ('QoS ' + qos(row)) if qos(row) else '') if part)
+        node, agent = row.node or '', client_name(row.user_agent)
+        lines = [[node if index == 0 else '', agent if index == 0 else '', crypto, medium, account_side, remote_side, loss, '', extra if index == 0 else '']
+                 for index, (medium, crypto, account_side, remote_side, loss) in enumerate(media_sides(row))]
+        second.append(lines or [[node, agent, '', '', '', '', '', '', extra]])
+    widths = [max(len(str(value)) for value in column) for column in zip(headers, *first, *(line for lines in second for line in lines))]
+
+    def line(values):
+        return '  '.join(str(value).ljust(width) for value, width in zip(values, widths)).rstrip()
+    print(line(headers))
+    previous = None
+    for row, values, media in zip(legs, first, second):
+        if row.call_id == previous:
+            values = [''] + values[1:]      # the next leg of the same call
+        previous = row.call_id
+        print(line(values))
+        for media_values in media:
+            print(line(media_values))
+
+
+def show_call(session, call_id, options):
+    rows = sorted(session.execute('SELECT * FROM call_records WHERE call_id = %s', [call_id]), key=lambda row: row.started_at)
+    if not rows:
+        sys.exit(f'No call record with Call-ID {call_id}')
+    if options.export:
+        export(rows, options.export)
+        return
+    if options.json:
+        print(json.dumps([as_dict(row) for row in rows], indent=2))
+        return
+    print(clock())
+    print(f'Call {call_id}: {len(rows)} leg(s)')
+    for row in rows:
+        print(f'\n  {row.direction or row.kind} {row.kind} leg of {row.account or "?"} on node {row.node}, {row.app or "?"} application')
+        fields = [
+            ('remote', ' '.join(part for part in (row.remote_display, f'<{row.remote}>' if row.remote else None) if part)),
+            ('started', when(row.started_at)),
+            ('answered', when(row.answered_at)),
+            ('ended', when(row.ended_at)),
+            ('duration', duration(row)),
+            ('result', outcome(row) + (' ({})'.format(' '.join(str(part) for part in (row.status, row.reason) if part))
+                                       if row.answered_at and row.ended_at and (row.status or row.reason) else '')),
+            ('media', '+'.join(sorted(row.media or []))),
+            ('encryption', ', '.join(f'{media} {kind}' for media, kind in sorted((getattr(row, 'encryption', None) or {}).items()))),
+            ('packet loss', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
+            ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items()))),
+            ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items()))),
+            ('client', ' '.join(part for part in (row.client_ip, f'({row.user_agent})' if row.user_agent else None) if part)),
+            ('SIP backend', row.sip_backend),
+            ('call link', row.call_link),
+            ('room', row.room),
+            ('relayed by', row.relayed_by),
+            ('QoS', ' -- '.join(part for part in (qos(row), row.qos_conclusion) if part)),
+            ('leg', row.leg),
+        ]
+        for name, value in fields:
+            if value:
+                print(f'    {name + ":":<13}{value}')
+        if options.qos and row.qos_summary:
+            try:
+                summary = json.dumps(json.loads(row.qos_summary), indent=2)
+            except ValueError:
+                summary = row.qos_summary
+            print('    QoS summary:\n' + '\n'.join('      ' + line for line in summary.splitlines()))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Show the call detail records.', formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog=__doc__.split('\n\n', 1)[1])
+    parser.add_argument('--config-dir', '--config-folder', dest='config_directory', default=DEFAULT_CONFIG_DIR, metavar='PATH',
+                        help=f'the SylkServer config directory (default {DEFAULT_CONFIG_DIR})')
+    parser.add_argument('call_id', nargs='?', metavar='CALL-ID', help='show this call')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--day', metavar='YYYY-MM-DD', help='the calls of a day (UTC; default today)')
+    selection.add_argument('--account', metavar='AOR', help="an account's calls")
+    parser.add_argument('--month', metavar='YYYY-MM', help='the calls of a month, or with --account its month')
+    parser.add_argument('--all', action='store_true', help="calls past and present (default: only those in progress)")
+    parser.add_argument('--active', action='store_true', help='with --day, --month or --account: only calls still in progress')
+    parser.add_argument('--app', choices=('webrtc', 'echo', 'playback', 'conference'), help='only the legs of this application')
+    parser.add_argument('--qos', action='store_true', help="with a Call-ID: each leg's whole QoS summary")
+    parser.add_argument('--limit', type=int, default=10, help='legs to show at most, the newest (default 10)')
+    parser.add_argument('--utc', action='store_true', help="show the times in UTC (default: this machine's time zone)")
+    parser.add_argument('--json', action='store_true', help='print the rows as JSON')
+    parser.add_argument('--export', metavar='FILE', help='write the rows as CSV to FILE (- for stdout)')
+    options = parser.parse_args()
+    USE_UTC = options.utc
+    if options.day and options.month:
+        parser.error('--day and --month go separately')
+
+    try:
+        import cassandra.cluster  # noqa: F401
+    except ImportError:
+        sys.exit('The Cassandra driver (python3-cassandra) is not installed')
+
+    cluster, session = connect(*cassandra_settings(options.config_directory))
+    try:
+        if options.call_id:
+            show_call(session, options.call_id, options)
+        else:
+            list_legs(session, options)
+    finally:
+        cluster.shutdown()

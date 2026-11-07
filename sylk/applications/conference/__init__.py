@@ -478,6 +478,24 @@ class ConferenceApplication(SylkApplication):
         if self._is_videoroom_gateway_session(session):
             session._sylk_from_gateway = True
 
+        # Its call detail record (one leg, following the session by itself):
+        # 'bridge' for the audio bridge, 'chat' for the chat leg of a WebRTC
+        # video room participant (sharing its Call-ID with that participant's
+        # videoroom leg), 'conference' for a participant. Written before any
+        # rejection below, so refused calls are recorded too.
+        from sylk.applications.webrtcgateway.cdr import SessionCallRecord
+        if getattr(session, '_sylk_audio_bridge', False):
+            kind = 'bridge'
+        elif getattr(session, '_sylk_from_gateway', False):
+            kind = 'chat'
+        else:
+            kind = 'conference'
+        try:
+            room_text = '%s@%s' % (_uri_field(session.request_uri.user), _uri_field(session.request_uri.host))
+        except Exception:
+            room_text = None
+        session._sylk_cdr = SessionCallRecord('conference', session, kind=kind, room=room_text)
+
         audio_streams = [stream for stream in session.proposed_streams if stream.type=='audio']
         chat_streams = [stream for stream in session.proposed_streams if stream.type=='chat']
         transfer_streams = [stream for stream in session.proposed_streams if stream.type=='file-transfer']
@@ -819,6 +837,9 @@ class ConferenceApplication(SylkApplication):
             room.config.disable_music_on_hold = True
         room.start()
         room.add_session(session)
+        cdr = getattr(session, '_sylk_cdr', None)
+        if cdr is not None:
+            cdr.leg.room = room.uri     # the room it joined (after the conference selector, not the number dialed)
         # session start is logged by Room.add_session (started by/joined)
         for stream in (stream for stream in session.streams or [] if getattr(stream, 'msrp', None) is not None):
             try:

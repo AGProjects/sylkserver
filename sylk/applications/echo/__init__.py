@@ -132,8 +132,11 @@ class EchoHandler(object):
 
         self.end_timer = None
         self.stats_logger = None
+        self.cdr = None
 
     def run(self):
+        from sylk.applications.webrtcgateway.cdr import SessionCallRecord
+        self.cdr = SessionCallRecord('echo', self.session)
         notification_center = NotificationCenter()
         notification_center.add_observer(self, sender=self.session)
 

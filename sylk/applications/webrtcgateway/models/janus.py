@@ -270,6 +270,7 @@ class Headers(JSONArray):
 class SIPCall(JSONObject):
     request = FixedValueProperty('call')
     uri = StringProperty(validator=URIValidator())  # this comes from the client request.uri which was validated as an AOR and we need a URI
+    call_id = StringProperty(optional=True)  # the Call-ID of the INVITE; Janus makes one up when absent
     srtp = LimitedChoiceProperty(['sdes_optional', 'sdes_mandatory'], optional=True)
     headers = ArrayProperty(Headers, optional=True)
     autoaccept_reinvites = BooleanProperty(default=False, optional=True)

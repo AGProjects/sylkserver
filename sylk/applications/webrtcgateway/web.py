@@ -1671,6 +1671,115 @@ class AdminWebHandler(object, metaclass=Singleton):
     # end-points. Consumed by the admin UI's Sessions section.
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Calls -- the call detail records (cdr.py, docs/CALL-RECORDS.md), as
+    # tools/sylk-cdrs shows them: by default the calls in progress, else
+    # the newest legs of today, a day, a month or an account; one call by
+    # its Call-ID with every leg in full.
+    # ------------------------------------------------------------------
+
+    CALLS_MAX_LIMIT = 1000
+
+    @staticmethod
+    def _call_row(row, with_summary=False):
+        data = {}
+        for name in row._columns:
+            value = getattr(row, name, None)
+            if name == 'qos_summary' and not with_summary:
+                continue
+            if isinstance(value, datetime.datetime):
+                value = (value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)).isoformat()
+            elif isinstance(value, dict) or hasattr(value, 'items'):
+                value = dict(value)
+            elif isinstance(value, (set, frozenset, list, tuple)) or (hasattr(value, '__iter__') and not isinstance(value, (str, bytes))):
+                value = sorted(value)
+            data[name] = value
+        if with_summary and data.get('qos_summary'):
+            try:
+                data['qos_summary'] = json.loads(data['qos_summary'])
+            except ValueError:
+                pass
+        return data
+
+    @app.route('/calls', methods=['GET'])
+    def list_calls(self, request):
+        self._check_auth(request)
+        request.setHeader('Content-Type', 'application/json')
+        if not (CASSANDRA_MODULES_AVAILABLE and CassandraConfig.cluster_contact_points):
+            request.setResponseCode(501)
+            return json.dumps({'error': 'call records need the Cassandra backend'})
+        args = request.args or {}
+
+        def arg(name):
+            return args.get(name.encode(), [b''])[0].decode('utf-8', 'replace').strip()
+        day, month, account, app_filter = arg('day'), arg('month'), arg('account').lower(), arg('app')
+        try:
+            limit = max(1, min(int(arg('limit') or 10), self.CALLS_MAX_LIMIT))
+        except ValueError:
+            limit = 10
+        history = bool(day or month or account)
+        active = arg('scope') == 'active' or (arg('scope') != 'all' and not history)
+        deferred = defer.Deferred()
+
+        @run_in_thread('cassandra')
+        def query():
+            from .models.storage.cassandra import CallRecordByAccount, CallRecordByDay, CallRecordByMonth
+            now = datetime.datetime.now(datetime.timezone.utc)
+            try:
+                if account:
+                    queries = [CallRecordByAccount.objects(account=account, month=month or now.strftime('%Y-%m'))]
+                elif month:
+                    queries = [CallRecordByMonth.objects(month=month)]
+                elif day:
+                    queries = [CallRecordByDay.objects(day=day)]
+                else:
+                    days = [now.strftime('%Y-%m-%d')]
+                    if active:
+                        days.append((now - datetime.timedelta(days=1)).strftime('%Y-%m-%d'))   # calls in progress over midnight
+                    queries = [CallRecordByDay.objects(day=value) for value in days]
+                # calls in progress: the partitions read whole and filtered (a long call is
+                # not among the newest legs); otherwise the newest legs
+                rows = []
+                for queryset in queries:
+                    rows.extend(queryset.limit(None) if active else queryset.limit(limit))
+                if active:
+                    rows = [row for row in rows if row.ended_at is None]
+                if app_filter:
+                    rows = [row for row in rows if (row.app or '') == app_filter]
+                rows.sort(key=lambda row: row.started_at, reverse=True)
+                limited = len(rows) > limit
+                result = {'server_time': now.isoformat(), 'scope': 'active' if active else 'all',
+                          'limit': limit, 'limited': limited, 'legs': [self._call_row(row) for row in rows[:limit]]}
+            except Exception as e:
+                result = {'error': str(e)}
+            reactor.callFromThread(deferred.callback, json.dumps(result))
+
+        query()
+        return deferred
+
+    @app.route('/calls/<string:call_id>', methods=['GET'])
+    def show_call(self, request, call_id):
+        self._check_auth(request)
+        request.setHeader('Content-Type', 'application/json')
+        if not (CASSANDRA_MODULES_AVAILABLE and CassandraConfig.cluster_contact_points):
+            request.setResponseCode(501)
+            return json.dumps({'error': 'call records need the Cassandra backend'})
+        deferred = defer.Deferred()
+
+        @run_in_thread('cassandra')
+        def query():
+            from .models.storage.cassandra import CallRecord
+            try:
+                rows = sorted(CallRecord.objects(call_id=call_id), key=lambda row: row.started_at)
+                result = {'server_time': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'call_id': call_id,
+                          'legs': [self._call_row(row, with_summary=True) for row in rows]}
+            except Exception as e:
+                result = {'error': str(e)}
+            reactor.callFromThread(deferred.callback, json.dumps(result))
+
+        query()
+        return deferred
+
     @app.route('/sessions', methods=['GET'])
     def list_sessions(self, request):
         self._check_auth(request)

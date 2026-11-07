@@ -8,6 +8,7 @@ outgoing call gets a handle of its own. This module translates between the
 plugin requests/events and the ConnectionHandler sip_* interface.
 """
 
+import uuid
 from ..janus import JanusBackend, SIPPluginHandle
 from ..models import janus, sylkrtc
 from .base import SIPAccountBackend, SIPBackend, SIPCallBackend
@@ -118,8 +119,11 @@ class JanusSIPBackend(SIPBackend):
         proxy = self.handler._lookup_sip_proxy(uri, sender=account_info.id)
         # Create a new plugin handle and 'register' it, without actually doing so
         janus_handle = SIPPluginHandle(self.handler.janus_session, event_handler=self.janus_event_handler)
+        # Our own Call-ID: Janus would only tell its own at 183/200, and the
+        # call is known by it from the start (call detail records, QoS)
+        session_info.call_id = uuid.uuid4().hex
         try:
-            janus_handle.call(account_info, uri=uri, sdp=sdp, proxy=proxy, headers=headers)
+            janus_handle.call(account_info, uri=uri, sdp=sdp, proxy=proxy, headers=headers, call_id=session_info.call_id)
         except Exception:
             janus_handle.detach()
             raise

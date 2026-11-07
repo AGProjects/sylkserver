@@ -143,8 +143,11 @@ class PlaybackHandler(object):
         self.caller = '%s@%s' % (session.remote_identity.uri.user, session.remote_identity.uri.host)
         self.proc = None
         self.stats_logger = None
+        self.cdr = None
 
     def run(self):
+        from sylk.applications.webrtcgateway.cdr import SessionCallRecord
+        self.cdr = SessionCallRecord('playback', self.session)
         notification_center = NotificationCenter()
         notification_center.add_observer(self, sender=self.session)
         self.session.send_ring_indication()

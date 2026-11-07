@@ -121,7 +121,7 @@ function switchView(v) {
   });
   if (v !== 'conferences') closeDrawer();
   if (v === 'conferences') loadRooms();
-  else if (v === 'sessions') loadSessions();
+  else if (v === 'sessions') loadCalls();
   else if (v === 'endpoints') loadEndpoints();
   else if (v === 'accounts') loadAccounts();
   else if (v === 'media') loadMedia();
@@ -244,11 +244,13 @@ function showDashboard(username) {
       <section id="view-sessions" style="display:none">
         <div class="toolbar">
           <h2>Sessions</h2>
-          <span class="count" id="sessCount">—</span>
+          <span class="count" id="callsCount">—</span>
           <span class="spacer"></span>
-          <button class="btn btn-accent" onclick="loadSessions()">Refresh</button>
+          <span class="hint" id="callsClock" style="margin-right:10px"></span>
+          <button class="btn btn-accent" onclick="loadCalls()">Refresh</button>
         </div>
         <div class="card" id="chart-sessions" style="margin-bottom:14px;padding:16px 20px"></div>
+        <div id="sessLive" style="display:none">
         <div class="card">
           <table>
             <thead><tr>
@@ -263,6 +265,52 @@ function showDashboard(username) {
               <tr><td colspan="6" class="empty">Loading…</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="hint" style="padding:0 4px">Without the Cassandra backend there are no call records: these are the sessions in progress on this node only.</div>
+        </div>
+        <div id="callsDb">
+        <div class="card" style="padding:16px;margin-bottom:14px">
+          <form onsubmit="return callsSearch(event)" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+            <select id="callsScope" onchange="callsScopeChanged()" class="calls-input">
+              <option value="all" selected>Past and present</option>
+              <option value="active">In progress</option>
+            </select>
+            <input id="callsDay" type="date" title="a day (UTC)" class="calls-input" onchange="callsDayOrMonth('day')">
+            <input id="callsMonth" type="month" title="a month (UTC)" class="calls-input" onchange="callsDayOrMonth('month')">
+            <input id="callsAccount" placeholder="account (user@domain)" autocomplete="off" class="calls-input" style="flex:1;min-width:180px">
+            <select id="callsApp" class="calls-input">
+              <option value="">All applications</option>
+              <option value="webrtc">webrtc</option>
+              <option value="conference">conference</option>
+              <option value="echo">echo</option>
+              <option value="playback">playback</option>
+            </select>
+            <input id="callsLimit" type="number" min="1" max="1000" value="10" title="legs shown at most" class="calls-input" style="width:80px">
+            <button class="btn btn-accent" type="submit">Show calls</button>
+          </form>
+          <form onsubmit="return callsFind(event)" style="display:flex;gap:10px;align-items:center;margin-top:10px">
+            <input id="callsCallId" placeholder="Call-ID" autocomplete="off" class="calls-input" style="flex:1">
+            <button class="btn btn-light" type="submit">Find call</button>
+          </form>
+        </div>
+        <div id="callDetail"></div>
+        <div class="card" style="overflow-x:auto">
+          <table>
+            <thead><tr>
+              <th>Started / node</th>
+              <th>Call-ID / client</th>
+              <th>Leg / media</th>
+              <th>Account</th>
+              <th>Remote</th>
+              <th>Duration</th>
+              <th>Result</th>
+            </tr></thead>
+            <tbody id="callsBody">
+              <tr><td colspan="7" class="empty">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="hint" style="padding:0 4px">From the call records in Cassandra: the calls of every node, past and in progress. Without a day, month or account: today's calls. Times in this browser's time zone. Below 0.3% the packet loss is not shown in the list. With "In progress" the list refreshes by itself.</div>
         </div>
       </section>
       <section id="view-endpoints" style="display:none">
@@ -468,59 +516,6 @@ function fmtBytes(n) {
   let i = -1;
   do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
   return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
-}
-
-async function loadSessions() {
-  const r = await api('sessions');
-  if (r.status === 403) { boot(); return; }
-  const j = await r.json().catch(() => ({ sessions: [] }));
-  const ss = j.sessions || [];
-  $('sessCount').textContent = ss.length + (ss.length === 1 ? ' session' : ' sessions');
-  const body = $('sessBody');
-  if (!body) return;
-  if (!ss.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty">No active one-to-one sessions right now.</td></tr>`;
-    return;
-  }
-  // legs of the same call (both parties on this gateway) share a Call-ID —
-  // use that to show the peer's user agent on each leg
-  const legsByCall = {};
-  ss.forEach(s => { if (s.call_id) (legsByCall[s.call_id] = legsByCall[s.call_id] || []).push(s); });
-  body.innerHTML = ss.map(s => {
-    const peer = s.call_id && (legsByCall[s.call_id] || []).length === 2
-      ? legsByCall[s.call_id].find(l => l !== s) : null;
-    const incoming = s.direction === 'incoming';
-    const stateColors = { established: ['#ecfdf5', '#047857'], accepted: ['#ecfdf5', '#047857'],
-                          early_media: ['#fef3c7', '#92400e'], ringing: ['#fef3c7', '#92400e'],
-                          progress: ['#fef3c7', '#92400e'], connecting: ['#eff6ff', '#1d4ed8'],
-                          terminated: ['#fef2f2', '#b91c1c'] };
-    const c = stateColors[s.state] || ['#f1f5f9', '#475569'];
-    const state = `<span class="badge" style="background:${c[0]};color:${c[1]}">${esc(s.state || '?')}</span>`;
-    const mediaBadges = { audio: '<span class="badge badge-sip">Audio</span>',
-                          video: '<span class="badge badge-webrtc">Video</span>' };
-    const media = (s.media || []).map(m => mediaBadges[m] || `<span class="badge" style="background:#f1f5f9;color:#475569">${esc(m)}</span>`).join(' ') || '—';
-    const rtp = Object.keys(s.media_ports || {}).map(m =>
-      `<div class="mono" style="font-size:11px;color:#64748b;margin-top:3px" title="far-end RTP endpoint (${esc(m)})">${esc(m)} ${esc(s.media_ports[m])}</div>`).join('');
-    const dir = incoming ? '←' : '→';
-    const slow = (s.slow_download ? ' <span style="color:#dc2626;font-size:11px">↓slow</span>' : '')
-               + (s.slow_upload ? ' <span style="color:#dc2626;font-size:11px">↑slow</span>' : '');
-    const name = s.remote_display_name ? `<div style="font-weight:600">${esc(s.remote_display_name)}${slow}</div>` : (slow ? `<div>${slow}</div>` : '');
-    return `
-    <tr style="cursor:default">
-      <td>
-        ${name}
-        <div class="mono" style="font-size:12px">${esc(stripSip(s.account || ''))} ${dir} ${esc(stripSip(s.remote_uri || ''))}</div>
-        ${s.call_id ? `<div class="mono" style="font-size:11px;color:#94a3b8">${esc(s.call_id)}</div>` : ''}
-      </td>
-      <td class="mono hide">${esc(s.address || '—')}</td>
-      <td>${media}${rtp}</td>
-      <td>${state}</td>
-      <td class="mono">${fmtDuration(s.duration)}</td>
-      <td class="hide" style="font-size:13px;color:#475569">${esc(s.user_agent || '—')}
-        ${peer ? `<div style="font-size:11px;color:#94a3b8" title="user agent of the other party (its own leg is listed too)">peer: ${esc(peer.user_agent || '?')}</div>` : ''}
-      </td>
-    </tr>`;
-  }).join('');
 }
 
 function statTile(label, value, subLines) {
@@ -1784,7 +1779,7 @@ function startLive() {
   // polled — its backend scans are heavier, so it loads on demand.
   pollTimer = setInterval(() => {
     if (currentView === 'endpoints') loadEndpoints();
-    else if (currentView === 'sessions') loadSessions();
+    else if (currentView === 'sessions' && (callsNoDb || ($('callsScope') && $('callsScope').value === 'active'))) loadCalls();
     else if (currentView === 'conferences') loadRooms();
     if (currentRoom) renderParticipants();
   }, 7000);
@@ -1832,3 +1827,259 @@ window.addEventListener('hashchange', () => {
 });
 
 boot();
+
+
+/* ---------- calls (call detail records) ---------- */
+const CALLS_LOSS_SHOWN = 0.3;
+
+function callsScopeChanged() { loadCalls(); }
+
+function callsDayOrMonth(which) {
+  // a day or a month: history, so past and present
+  if (which === 'day' && $('callsDay').value) $('callsMonth').value = '';
+  if (which === 'month' && $('callsMonth').value) $('callsDay').value = '';
+  if ($('callsDay').value || $('callsMonth').value) $('callsScope').value = 'all';
+}
+
+function callsSearch(e) { if (e) e.preventDefault(); loadCalls(); return false; }
+
+function callsTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function callsZone() {
+  const offset = -new Date().getTimezoneOffset();
+  const sign = offset >= 0 ? '+' : '-';
+  const abs = Math.abs(offset);
+  return `UTC${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+}
+
+function callsDuration(leg) {
+  if (leg.duration != null) return fmtDuration(leg.duration);
+  if (leg.answered_at && !leg.ended_at) return fmtDuration(Math.max(0, Math.floor((Date.now() - new Date(leg.answered_at)) / 1000))) + '+';
+  return '';
+}
+
+function callsReason(leg) {
+  if (!leg.ended_at) return 'in progress';
+  let text = (leg.reason || '').trim();
+  if (leg.status != null && text.startsWith(String(leg.status))) text = text.slice(String(leg.status).length).trim();
+  return text || (leg.answered_at ? 'answered' : 'not answered');
+}
+
+function callsClient(ua) {
+  let text = (ua || '').trim();
+  if (text.includes(' - ')) text = text.slice(text.lastIndexOf(' - ') + 3).trim();
+  return text.length > 36 ? text.slice(0, 35) + '…' : text;
+}
+
+// one entry per medium: [medium, encryption, account side, other side, loss]
+function callsMedia(leg) {
+  const remote = leg.remote_rtp || {}, local = leg.local_rtp || {}, enc = leg.encryption || {}, loss = leg.loss_pct || {};
+  const media = Array.from(new Set([...(leg.media || []), ...Object.keys(remote), ...Object.keys(local)])).sort();
+  return media.map(m => {
+    const lost = loss[m] != null && loss[m] > CALLS_LOSS_SHOWN ? `${Number(loss[m]).toFixed(1)}% lost` : '';
+    return leg.app === 'webrtc'
+      ? [m, enc[m] || '', leg.client_ip || '', remote[m] || '', lost]     // the client; Janus's RTP
+      : [m, enc[m] || '', remote[m] || '', local[m] || '', lost];         // the caller's RTP; this server's
+  });
+}
+
+function callsQos(leg) {
+  if (!leg.qos_evaluation && leg.qos_loss_pct == null) return '';
+  return `QoS ${esc(leg.qos_evaluation || '?')}${leg.qos_loss_pct != null ? ' ' + Number(leg.qos_loss_pct).toFixed(1) + '% loss' : ''}`;
+}
+
+function callsSmall(text, color) {
+  return `<div class="mono" style="font-size:11px;color:${color || '#64748b'};margin-top:3px">${text}</div>`;
+}
+
+// Set once /calls answers 501 (no Cassandra backend): the tab then shows the
+// live sessions of this node, as it did before the call records.
+let callsNoDb = false;
+
+async function loadSessions() {
+  const r = await api('sessions');
+  if (r.status === 403) { boot(); return; }
+  const j = await r.json().catch(() => ({ sessions: [] }));
+  const ss = j.sessions || [];
+  $('callsCount').textContent = ss.length + (ss.length === 1 ? ' session' : ' sessions');
+  const body = $('sessBody');
+  if (!body) return;
+  if (!ss.length) {
+    body.innerHTML = `<tr><td colspan="6" class="empty">No active one-to-one sessions right now.</td></tr>`;
+    return;
+  }
+  // legs of the same call (both parties on this gateway) share a Call-ID —
+  // use that to show the peer's user agent on each leg
+  const legsByCall = {};
+  ss.forEach(s => { if (s.call_id) (legsByCall[s.call_id] = legsByCall[s.call_id] || []).push(s); });
+  body.innerHTML = ss.map(s => {
+    const peer = s.call_id && (legsByCall[s.call_id] || []).length === 2
+      ? legsByCall[s.call_id].find(l => l !== s) : null;
+    const incoming = s.direction === 'incoming';
+    const stateColors = { established: ['#ecfdf5', '#047857'], accepted: ['#ecfdf5', '#047857'],
+                          early_media: ['#fef3c7', '#92400e'], ringing: ['#fef3c7', '#92400e'],
+                          progress: ['#fef3c7', '#92400e'], connecting: ['#eff6ff', '#1d4ed8'],
+                          terminated: ['#fef2f2', '#b91c1c'] };
+    const c = stateColors[s.state] || ['#f1f5f9', '#475569'];
+    const state = `<span class="badge" style="background:${c[0]};color:${c[1]}">${esc(s.state || '?')}</span>`;
+    const mediaBadges = { audio: '<span class="badge badge-sip">Audio</span>',
+                          video: '<span class="badge badge-webrtc">Video</span>' };
+    const media = (s.media || []).map(m => mediaBadges[m] || `<span class="badge" style="background:#f1f5f9;color:#475569">${esc(m)}</span>`).join(' ') || '—';
+    const rtp = Object.keys(s.media_ports || {}).map(m =>
+      `<div class="mono" style="font-size:11px;color:#64748b;margin-top:3px" title="far-end RTP endpoint (${esc(m)})">${esc(m)} ${esc(s.media_ports[m])}</div>`).join('');
+    const dir = incoming ? '←' : '→';
+    const slow = (s.slow_download ? ' <span style="color:#dc2626;font-size:11px">↓slow</span>' : '')
+               + (s.slow_upload ? ' <span style="color:#dc2626;font-size:11px">↑slow</span>' : '');
+    const name = s.remote_display_name ? `<div style="font-weight:600">${esc(s.remote_display_name)}${slow}</div>` : (slow ? `<div>${slow}</div>` : '');
+    return `
+    <tr style="cursor:default">
+      <td>
+        ${name}
+        <div class="mono" style="font-size:12px">${esc(stripSip(s.account || ''))} ${dir} ${esc(stripSip(s.remote_uri || ''))}</div>
+        ${s.call_id ? `<div class="mono" style="font-size:11px;color:#94a3b8">${esc(s.call_id)}</div>` : ''}
+      </td>
+      <td class="mono hide">${esc(s.address || '—')}</td>
+      <td>${media}${rtp}</td>
+      <td>${state}</td>
+      <td class="mono">${fmtDuration(s.duration)}</td>
+      <td class="hide" style="font-size:13px;color:#475569">${esc(s.user_agent || '—')}
+        ${peer ? `<div style="font-size:11px;color:#94a3b8" title="user agent of the other party (its own leg is listed too)">peer: ${esc(peer.user_agent || '?')}</div>` : ''}
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function callsShowLive(live) {
+  callsNoDb = live;
+  $('sessLive').style.display = live ? '' : 'none';
+  $('callsDb').style.display = live ? 'none' : '';
+  $('callsClock').textContent = '';
+}
+
+async function loadCalls() {
+  if (callsNoDb) return loadSessions();
+  const body = $('callsBody');
+  if (!body) return;
+  const params = new URLSearchParams();
+  params.set('scope', $('callsScope').value);
+  if ($('callsDay').value) params.set('day', $('callsDay').value);
+  if ($('callsMonth').value) params.set('month', $('callsMonth').value);
+  if ($('callsAccount').value.trim()) params.set('account', $('callsAccount').value.trim());
+  if ($('callsApp').value) params.set('app', $('callsApp').value);
+  params.set('limit', $('callsLimit').value || '10');
+  const r = await api('calls?' + params.toString());
+  if (r.status === 403) { boot(); return; }
+  if (r.status === 501) { callsShowLive(true); return loadSessions(); }
+  const j = await r.json().catch(() => ({ error: 'bad answer' }));
+  if (j.error) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">${esc(j.error)}</td></tr>`;
+    $('callsCount').textContent = '—';
+    return;
+  }
+  $('callsClock').textContent = `server time ${callsTime(j.server_time)} · ${callsZone()}`;
+  const legs = j.legs || [];
+  // the legs of a call together, the calls by when their first leg started, newest first
+  const calls = new Map();
+  legs.forEach(l => { if (!calls.has(l.call_id)) calls.set(l.call_id, []); calls.get(l.call_id).push(l); });
+  const ordered = Array.from(calls.values())
+    .map(group => group.sort((a, b) => new Date(a.started_at) - new Date(b.started_at)))
+    .sort((a, b) => new Date(b[0].started_at) - new Date(a[0].started_at));
+  $('callsCount').textContent = `${calls.size} call${calls.size === 1 ? '' : 's'}, ${legs.length} leg${legs.length === 1 ? '' : 's'}` +
+    (j.scope === 'active' ? ' in progress' : '') + (j.limited ? ` (newest ${j.limit}, raise the limit for more)` : '');
+  if (!legs.length) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">${j.scope === 'active' ? 'No calls in progress.' : 'No calls.'}</td></tr>`;
+    return;
+  }
+  body.innerHTML = ordered.map(group => group.map((leg, index) => {
+    const media = callsMedia(leg);
+    const kinds = media.map(m => callsSmall(esc(m[0]) + (m[1] ? ' ' + esc(m[1]) : ''))).join('');
+    const accountSide = media.map(m => callsSmall(esc(m[2] || '—'))).join('');
+    const remoteSide = media.map(m => callsSmall(esc(m[3] || '—'))).join('');
+    const loss = media.map(m => callsSmall(m[4] ? esc(m[4]) : '&nbsp;', '#dc2626')).join('');
+    const code = leg.status != null ? `<span class="mono">${esc(leg.status)}</span> ` : '';
+    const reason = callsReason(leg);
+    const reasonColor = reason === 'in progress' ? '#1d4ed8' : (leg.answered_at ? '#047857' : '#b91c1c');
+    const extra = [leg.kind && leg.kind !== 'call' ? esc(leg.kind) : '', callsQos(leg)].filter(Boolean).join(' · ');
+    const top = index === 0 ? 'border-top:2px solid var(--border)' : '';
+    return `
+    <tr style="cursor:default;${top}">
+      <td class="mono" style="font-size:12px;white-space:nowrap">${index === 0 ? esc(callsTime(leg.started_at)) : ''}${callsSmall(esc(leg.node || ''))}</td>
+      <td style="white-space:nowrap"><a href="#" class="mono" style="font-size:11px" onclick="return callsOpen('${encodeURIComponent(leg.call_id)}')">${esc(leg.call_id)}</a>${callsSmall(esc(callsClient(leg.user_agent)), '#475569')}</td>
+      <td style="white-space:nowrap"><div>${esc(leg.app || '')} ${esc(leg.direction || leg.kind || '')}</div>${kinds}</td>
+      <td><div class="mono" style="font-size:12px">${esc(leg.account || '')}</div>${accountSide}</td>
+      <td><div class="mono" style="font-size:12px">${esc(leg.remote || '')}</div>${remoteSide}</td>
+      <td class="mono"><div>${esc(callsDuration(leg))}</div>${loss}</td>
+      <td style="white-space:nowrap"><div>${code}<span style="color:${reasonColor}">${esc(reason)}</span></div>${extra ? callsSmall(extra) : ''}</td>
+    </tr>`;
+  }).join('')).join('');
+}
+
+function callsFind(e) {
+  if (e) e.preventDefault();
+  const id = $('callsCallId').value.trim();
+  if (id) callsOpen(encodeURIComponent(id));
+  return false;
+}
+
+async function callsOpen(encId) {
+  const id = decodeURIComponent(encId);
+  const box = $('callDetail');
+  box.innerHTML = `<div class="card" style="padding:16px;margin-bottom:14px">Loading call ${esc(id)}…</div>`;
+  const r = await api('calls/' + encodeURIComponent(id));
+  if (r.status === 403) { boot(); return false; }
+  const j = await r.json().catch(() => ({ error: 'bad answer' }));
+  if (j.error || !(j.legs || []).length) {
+    box.innerHTML = `<div class="card" style="padding:16px;margin-bottom:14px">${esc(j.error || 'No call record with Call-ID ' + id)}
+      <button class="btn btn-light" style="float:right" onclick="$('callDetail').innerHTML=''">Close</button></div>`;
+    return false;
+  }
+  const field = (name, value) => value ? `<tr><td style="color:#64748b;white-space:nowrap;padding:3px 12px 3px 0">${esc(name)}</td><td class="mono" style="font-size:12px;padding:3px 0">${value}</td></tr>` : '';
+  const pairs = obj => Object.keys(obj || {}).sort().map(k => `${esc(k)} ${esc(obj[k])}`).join(', ');
+  const legs = j.legs.map(leg => {
+    const sideA = leg.app === 'webrtc' ? 'client' : 'caller RTP', sideB = leg.app === 'webrtc' ? 'server RTP' : 'caller RTP';
+    const loss = Object.keys(leg.loss_pct || {}).sort().map(k => `${esc(k)} ${Number(leg.loss_pct[k]).toFixed(1)}%`).join(', ');
+    return `
+      <div style="margin-top:12px">
+        <div style="font-weight:600">${esc(leg.direction || '')} ${esc(leg.kind || '')} leg of ${esc(leg.account || '?')}
+          <span style="color:#64748b;font-weight:400">on node ${esc(leg.node || '?')}, ${esc(leg.app || '?')} application</span></div>
+        <table style="margin-top:4px">
+          ${field('remote', esc([leg.remote_display, leg.remote ? '<' + leg.remote + '>' : ''].filter(Boolean).join(' ')))}
+          ${field('started', esc(callsTime(leg.started_at)))}
+          ${field('answered', esc(callsTime(leg.answered_at)))}
+          ${field('ended', esc(callsTime(leg.ended_at)))}
+          ${field('duration', esc(callsDuration(leg)))}
+          ${field('result', esc([leg.status, callsReason(leg)].filter(v => v != null && v !== '').join(' ')))}
+          ${field('media', esc((leg.media || []).join('+')))}
+          ${field('encryption', pairs(leg.encryption))}
+          ${field('packet loss', loss)}
+          ${field(sideB === 'server RTP' ? 'server RTP' : 'caller RTP', pairs(leg.remote_rtp))}
+          ${leg.app !== 'webrtc' ? field('server RTP', pairs(leg.local_rtp)) : ''}
+          ${field('client', esc([leg.client_ip, leg.user_agent ? '(' + leg.user_agent + ')' : ''].filter(Boolean).join(' ')))}
+          ${field('SIP backend', esc(leg.sip_backend))}
+          ${field('call link', esc(leg.call_link))}
+          ${field('room', esc(leg.room))}
+          ${field('relayed by', esc(leg.relayed_by))}
+          ${field('QoS', [callsQos(leg), esc(leg.qos_conclusion || '')].filter(Boolean).join(' — '))}
+          ${field('leg', esc(leg.leg))}
+        </table>
+        ${leg.qos_summary ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:13px;color:#475569">QoS summary</summary><pre class="mono" style="font-size:11px;white-space:pre-wrap">${esc(JSON.stringify(leg.qos_summary, null, 2))}</pre></details>` : ''}
+      </div>`;
+  }).join('');
+  box.innerHTML = `
+    <div class="card" style="padding:16px;margin-bottom:14px">
+      <div style="display:flex;align-items:center;gap:10px">
+        <h3 style="margin:0;font-size:15px">Call <span class="mono">${esc(id)}</span></h3>
+        <span class="count">${j.legs.length} leg${j.legs.length === 1 ? '' : 's'}</span>
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn btn-light" onclick="$('callDetail').innerHTML=''">Close</button>
+      </div>
+      ${legs}
+    </div>`;
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  return false;
+}
