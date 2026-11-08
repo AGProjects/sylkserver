@@ -345,6 +345,21 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
         request.setHeader('Content-Type', 'application/json')
         return json.dumps({'node': homes.node, 'endpoints': AdminWebHandler.local_endpoints()})
 
+    # The live media statistics of the call legs in progress on this node, for
+    # the admin API of any node of the SIP Thor network (/calls, its 'live').
+    @app.route('/internal/calls', methods=['GET'])
+    def internal_calls(self, request):
+        homes = self._check_node_request(request)
+        request.setHeader('Content-Type', 'application/json')
+        answer = {'node': homes.node, 'legs': CallRecords().all_live_stats()}
+        if request.args.get(b'debug'):
+            # why a leg has no statistics: the handles Janus reports, the legs and the handle each points at
+            from .janus_events import JanusEvents
+            events = JanusEvents()
+            answer['debug'] = {'janus_handles': {str(handle): sorted(events.stats(handle)) for handle in events.handles},
+                               'legs_in_progress': CallRecords().live_legs()}
+        return json.dumps(answer, default=str)
+
     @app.route('/internal/conferences/<string:uri>', methods=['GET'])
     def internal_conference(self, request, uri):
         homes = self._check_node_request(request)
@@ -1770,17 +1785,79 @@ class AdminWebHandler(object, metaclass=Singleton):
                     pass
         return data
 
+    LIVE_NODE_TIMEOUT = 3
+
     @staticmethod
-    def _answer_calls(deferred, result):
+    def _iana_zone():
+        """This machine's IANA time zone ('Europe/Berlin'), or None: $TZ, /etc/timezone, the /etc/localtime link."""
+        candidates = [os.environ.get('TZ', '').lstrip(':')]
+        try:
+            with open('/etc/timezone') as f:
+                candidates.append(f.read().strip())
+        except OSError:
+            pass
+        try:
+            target = os.path.realpath('/etc/localtime')
+            if '/zoneinfo/' in target:
+                candidates.append(target.split('/zoneinfo/', 1)[1])
+        except OSError:
+            pass
+        for name in candidates:
+            if name and '/' in name or name == 'UTC':
+                return name
+        return None
+
+    @classmethod
+    def _server_zone(cls):
+        """This node's time zone, for the clients showing times in it: {'zone' (IANA, when known),
+        'name' (abbreviation now), 'offset' (seconds east of UTC now)}."""
+        now = datetime.datetime.now().astimezone()
+        return {'zone': cls._iana_zone(), 'name': now.tzname(), 'offset': int(now.utcoffset().total_seconds())}
+
+    def _answer_calls(self, deferred, result):
         """Answer a /calls query (reactor thread), with the live media statistics of
-        the legs in progress on this node added as 'live' (CallRecords.live_stats)."""
+        the legs in progress added as 'live': this node's from CallRecords.live_stats,
+        the other live nodes' asked through their /internal/calls, at once, each for
+        LIVE_NODE_TIMEOUT seconds at most. How each node answered is in 'live_nodes'."""
         records = CallRecords()
-        for leg in result.get('legs', ()):
-            if leg.get('ended_at') is None and leg.get('call_id') and leg.get('leg'):
+        homes = VideoroomHomes()
+        node = homes.node
+        in_progress = [leg for leg in result.get('legs', ()) if leg.get('ended_at') is None and leg.get('call_id') and leg.get('leg')]
+        for leg in in_progress:
+            if leg.get('node') in (None, node):
                 stats = records.live_stats(leg['call_id'], leg['leg'])
                 if stats:
                     leg['live'] = stats
-        deferred.callback(json.dumps(result))
+        others = sorted({leg['node'] for leg in in_progress if leg.get('node') and leg['node'] != node} & homes.live_nodes())
+        if not others:
+            deferred.callback(json.dumps(result))
+            return
+        from .file_proxy import fetch_json
+        stats = {}
+        status = {node: 'ok'}
+
+        def answered(answer, other):
+            status[other] = 'ok'
+            for entry in answer.get('legs', []):
+                stats[(entry.get('call_id'), entry.get('leg'))] = entry.get('live')
+
+        def failed(failure, other):
+            if failure.check(defer.TimeoutError):
+                status[other] = f'no answer in {self.LIVE_NODE_TIMEOUT}s'
+            else:
+                status[other] = failure.getErrorMessage() or failure.type.__name__
+            log.warning(f'Admin calls: node {other} did not give its live statistics: {status[other]}')
+
+        def assemble(_):
+            for leg in in_progress:
+                if 'live' not in leg and stats.get((leg['call_id'], leg['leg'])):
+                    leg['live'] = stats[(leg['call_id'], leg['leg'])]
+            result['live_nodes'] = status
+            deferred.callback(json.dumps(result))
+
+        queries = [fetch_json(other, '/webrtcgateway/internal/calls', self.LIVE_NODE_TIMEOUT).addCallbacks(answered, failed, callbackArgs=(other,), errbackArgs=(other,))
+                   for other in others]
+        defer.DeferredList(queries).addCallback(assemble)
 
     @app.route('/calls', methods=['GET'])
     def list_calls(self, request):
@@ -1829,7 +1906,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                     rows = [row for row in rows if (row.app or '') == app_filter]
                 rows.sort(key=lambda row: row.started_at, reverse=True)
                 limited = len(rows) > limit
-                result = {'server_time': now.isoformat(), 'scope': 'active' if active else 'all',
+                result = {'server_time': now.isoformat(), 'server_zone': self._server_zone(), 'scope': 'active' if active else 'all',
                           'limit': limit, 'limited': limited, 'legs': [self._call_row(row) for row in rows[:limit]]}
             except Exception as e:
                 result = {'error': str(e)}
@@ -1852,7 +1929,7 @@ class AdminWebHandler(object, metaclass=Singleton):
             from .models.storage.cassandra import CallRecord
             try:
                 rows = sorted(CallRecord.objects(call_id=call_id), key=lambda row: row.started_at)
-                result = {'server_time': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'call_id': call_id,
+                result = {'server_time': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'server_zone': self._server_zone(), 'call_id': call_id,
                           'legs': [self._call_row(row, with_summary=True) for row in rows]}
             except Exception as e:
                 result = {'error': str(e)}

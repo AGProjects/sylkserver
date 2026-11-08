@@ -274,6 +274,25 @@ class CallRecords(object, metaclass=Singleton):
                 return (JanusEvents().stats(handle_id) or None) if handle_id is not None else None
         return None
 
+    def all_live_stats(self):
+        """[{'call_id', 'leg', 'live'}]: the live statistics of every leg of this node in
+        progress that has some, for the other nodes' admin API (/internal/calls)."""
+        result = []
+        for leg in list(self._live.values()):
+            if leg.ended_at is None and leg.janus_handle_id is not None:
+                stats = JanusEvents().stats(leg.janus_handle_id)
+                if stats:
+                    result.append(dict(call_id=leg.key, leg=leg.leg, live=stats))
+        return result
+
+    def live_legs(self):
+        """The legs of this node in progress as the live statistics see them, to tell why a
+        leg has none: its keys, the Janus handle it points at, its media owner."""
+        return [dict(call_id=leg.key, leg=leg.leg, app=leg.app, kind=leg.kind, janus_handle_id=leg.janus_handle_id,
+                     media_owner=type(leg.media_owner).__name__ if leg.media_owner is not None else None,
+                     owner_handle=repr(getattr(leg.media_owner, 'janus_handle', None)))
+                for leg in list(self._live.values()) if leg.ended_at is None]
+
     def _fetch_qos(self, leg, attempt):
         """Add the QoS summary of the node's sylk-qos-server to the leg (reactor thread).
 

@@ -336,6 +336,7 @@ class JanusEvents(object, metaclass=Singleton):
         self._sessions = {}     # handle id -> Janus session id
         self._finished = {}     # handle id -> (when dropped, its streams): the totals, for the end of its call record
         self._first_push = True
+        self._unrecognized = True   # the first media statistics event not understood is logged
         self.forwarder = _Forwarder()
 
     def start(self):
@@ -381,25 +382,43 @@ class JanusEvents(object, metaclass=Singleton):
                 except Exception as e:
                     log.warning('Janus events: cannot process an event: {}'.format(e))
 
+    @staticmethod
+    def _media_stats(body):
+        """The per-medium statistics in the body of a media stats event: one object, or with
+        combine_media_stats = true in janus.jcfg (events), an array of them, one per medium."""
+        if isinstance(body, dict):
+            return [body] if 'packets-received' in body else []
+        if isinstance(body, list):
+            return [item for item in body if isinstance(item, dict) and 'packets-received' in item]
+        return []
+
     def _handle(self, event, now):
         kind, handle_id, body = event.get('type'), event.get('handle_id'), event.get('event')
-        if not isinstance(body, dict):
-            return
         if kind == TYPE_MEDIA and handle_id is not None:
-            if event.get('subtype', MEDIA_STATS) != MEDIA_STATS or 'packets-received' not in body:
+            if event.get('subtype', MEDIA_STATS) != MEDIA_STATS:
                 return  # state changes and slow_link notices
-            media = body.get('media') or body.get('type')
-            mid = body.get('mid', body.get('mindex'))
-            substream = body.get('substream')
+            items = self._media_stats(body)
+            if not items:
+                if self._unrecognized:
+                    self._unrecognized = False
+                    log.warning('Janus events: media statistics in an unknown form (logged once): {}'.format(json.dumps(event)[:500]))
+                return
             streams = self._streams.setdefault(handle_id, {})
-            key = (mid if mid is not None else media, substream)
-            stream = streams.get(key)
-            if stream is None:
-                stream = streams[key] = _Stream(media, mid, substream)
-            stream.add(body, now)
+            for item in items:
+                media = item.get('media') or item.get('type')
+                mid = item.get('mid', item.get('mindex'))
+                substream = item.get('substream')
+                key = (mid if mid is not None else media, substream)
+                stream = streams.get(key)
+                if stream is None:
+                    stream = streams[key] = _Stream(media, mid, substream)
+                stream.add(item, now)
             if event.get('session_id') is not None:
                 self._sessions[handle_id] = event['session_id']
-        elif kind == TYPE_HANDLE and body.get('name') == 'detached' and handle_id is not None:
+            return
+        if not isinstance(body, dict):
+            return
+        if kind == TYPE_HANDLE and body.get('name') == 'detached' and handle_id is not None:
             self._drop(handle_id)
         elif kind == TYPE_WEBRTC and str(body.get('connection', '')).lower() == 'hangup' and handle_id is not None:
             self._drop(handle_id)

@@ -350,6 +350,7 @@ class SIPSessionInfo(object):
                         info['candidate'] = candidate
                     if typ == 'host' and info['host_candidate'] is None:
                         info['host_candidate'] = candidate
+        previous = (set(self.media or ()), dict(getattr(self, 'media_ports', None) or {}))
         self.media = media
         if remote:
             ports = {}
@@ -361,6 +362,13 @@ class SIPSessionInfo(object):
                         address, port = candidate
                 ports[mtype] = '{}:{}'.format(address or '?', port)
             self.media_ports = ports
+        # media added or removed during an answered call (video after audio): its call record
+        # follows at once, once per renegotiation, not only at the end of the call
+        leg = self.cdr
+        if leg is not None and leg.answered_at is not None and leg.ended_at is None and \
+                (set(self.media or ()), dict(self.media_ports or {})) != previous:
+            ConnectionHandler._cdr_sync(self)
+            CallRecords().save(leg)
 
     def init_outgoing(self, account, destination):
         self.account = account

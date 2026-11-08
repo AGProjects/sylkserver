@@ -310,7 +310,7 @@ function showDashboard(username) {
             </tbody>
           </table>
         </div>
-        <div class="hint" style="padding:0 4px">From the call records in Cassandra: the calls of every node, past and in progress. Without a day, month or account: today's calls. Times in this browser's time zone. Below 0.3% the packet loss is not shown in the list. With "In progress" the list refreshes by itself.</div>
+        <div class="hint" style="padding:0 4px">From the call records in Cassandra: the calls of every node, past and in progress. Without a day, month or account: today's calls. Times in this browser's time zone. Below 0.3% the packet loss is not shown in the list. With "In progress" the list refreshes by itself; a WebRTC leg in progress shows its bandwidth and packet loss as its node's Janus last reported them, a finished one its averages over the call and its quality (E-model grade, R, MOS).</div>
         </div>
       </section>
       <section id="view-endpoints" style="display:none">
@@ -1903,12 +1903,61 @@ function callsClient(ua) {
   return text.length > 36 ? text.slice(0, 35) + '…' : text;
 }
 
-// one entry per medium: [medium, encryption, account side, other side, loss]
+const CALLS_LIVE_STALE = 12;   // seconds after which a live sample is marked old (Janus stats_period is 5 by default)
+
+// {medium: 'in 32 out 33 kb/s, 4.0% lost (2.0% all)'}: the live statistics of a leg in progress, as its
+// node's Janus last reported them; the simulcast layers of a medium summed up, their loss the worst
+function callsLive(leg) {
+  const merged = {};
+  Object.keys(leg.live || {}).forEach(name => {
+    const s = leg.live[name] || {}, m = s.media || name.split('/')[0], t = merged[m] = merged[m] || {};
+    ['kbps_in', 'kbps_out'].forEach(k => { if (s[k] != null) t[k] = (t[k] || 0) + s[k]; });
+    ['loss_pct_now', 'loss_pct_total', 'age'].forEach(k => { if (s[k] != null) t[k] = Math.max(t[k] || 0, s[k]); });
+  });
+  const texts = {};
+  Object.keys(merged).forEach(m => {
+    const t = merged[m], parts = [];
+    const n = (v, d) => v != null ? Number(v).toFixed(d) : '?';
+    if (t.kbps_in != null || t.kbps_out != null) parts.push(`in ${n(t.kbps_in, 0)} out ${n(t.kbps_out, 0)} kb/s`);
+    if ((t.loss_pct_now || 0) > CALLS_LOSS_SHOWN || (t.loss_pct_total || 0) > CALLS_LOSS_SHOWN)
+      parts.push(`${n(t.loss_pct_now, 1)}% lost (${n(t.loss_pct_total, 1)}% all)`);
+    if ((t.age || 0) > CALLS_LIVE_STALE) parts.push(`${n(t.age, 0)}s old`);
+    texts[m] = parts.join(', ');
+  });
+  return texts;
+}
+
+// 'rtt 45 ms, 0.5%/0.0% lost in/out, 32/32 kb/s': a medium of a webrtc leg over the call, at its end
+function callsAverages(leg, m) {
+  const v = col => (leg[col] || {})[m];
+  const rtt = v('rtt_ms'), lossIn = v('loss_pct'), lossOut = v('loss_out_pct'), kIn = v('kbps_in'), kOut = v('kbps_out');
+  if (rtt == null && lossOut == null && kIn == null && kOut == null) return '';
+  const n = (x, d) => x != null ? Number(x).toFixed(d) : '?';
+  const parts = [];
+  if (rtt != null) parts.push(`rtt ${n(rtt, 0)} ms`);
+  if ((lossIn || 0) > CALLS_LOSS_SHOWN || (lossOut || 0) > CALLS_LOSS_SHOWN) parts.push(`${n(lossIn, 1)}%/${n(lossOut, 1)}% lost in/out`);
+  if (kIn != null || kOut != null) parts.push(`${n(kIn, 0)}/${n(kOut, 0)} kb/s`);
+  return parts.join(', ');
+}
+
+const CALLS_QUALITY_COLORS = { good: '#047857', medium: '#b45309', bad: '#b91c1c' };
+
+// 'good R 90 MOS 4.35' (coloured): the E-model grade of a webrtc leg's media (docs/CALL-RECORDS.md, Call quality)
+function callsQuality(leg) {
+  if (!leg.quality) return '';
+  const text = [leg.quality, leg.quality_r != null ? 'R ' + Number(leg.quality_r).toFixed(0) : '',
+                leg.quality_mos != null ? 'MOS ' + Number(leg.quality_mos).toFixed(2) : ''].filter(Boolean).join(' ');
+  return `<span style="color:${CALLS_QUALITY_COLORS[leg.quality] || '#475569'};font-weight:600">${esc(text)}</span>`;
+}
+
+// one entry per medium: [medium, encryption, account side, other side, loss or live/average statistics]
 function callsMedia(leg) {
   const remote = leg.remote_rtp || {}, local = leg.local_rtp || {}, enc = leg.encryption || {}, loss = leg.loss_pct || {};
-  const media = Array.from(new Set([...(leg.media || []), ...Object.keys(remote), ...Object.keys(local)])).sort();
+  const live = leg.ended_at ? {} : callsLive(leg);
+  const media = Array.from(new Set([...(leg.media || []), ...Object.keys(remote), ...Object.keys(local), ...Object.keys(live)])).sort();
   return media.map(m => {
-    const lost = loss[m] != null && loss[m] > CALLS_LOSS_SHOWN ? `${Number(loss[m]).toFixed(1)}% lost` : '';
+    const lost = m in live ? live[m]                        // what Janus reports now
+      : callsAverages(leg, m) || (loss[m] != null && loss[m] > CALLS_LOSS_SHOWN ? `${Number(loss[m]).toFixed(1)}% lost` : '');
     return leg.app === 'webrtc'
       ? [m, enc[m] || '', leg.client_ip || '', remote[m] || '', lost]     // the client; Janus's RTP
       : [m, enc[m] || '', remote[m] || '', local[m] || '', lost];         // the caller's RTP; this server's
@@ -2008,7 +2057,8 @@ async function loadCalls() {
     $('callsCount').textContent = '—';
     return;
   }
-  $('callsClock').textContent = `server time ${callsTime(j.server_time)} · ${callsZone()}`;
+  const silent = Object.entries(j.live_nodes || {}).filter(([n, why]) => why !== 'ok').map(([n, why]) => `node ${n} (${why})`);
+  $('callsClock').textContent = `server time ${callsTime(j.server_time)} · ${callsZone()}` + (silent.length ? ` · no live statistics from ${silent.join(', ')}` : '');
   const legs = j.legs || [];
   // the legs of a call together, the calls by when their first leg started, newest first
   const calls = new Map();
@@ -2027,11 +2077,11 @@ async function loadCalls() {
     const kinds = media.map(m => callsSmall(esc(m[0]) + (m[1] ? ' ' + esc(m[1]) : ''))).join('');
     const accountSide = media.map(m => callsSmall(esc(m[2] || '—'))).join('');
     const remoteSide = media.map(m => callsSmall(esc(m[3] || '—'))).join('');
-    const loss = media.map(m => callsSmall(m[4] ? esc(m[4]) : '&nbsp;', '#dc2626')).join('');
+    const loss = media.map(m => callsSmall(m[4] ? esc(m[4]) : '&nbsp;', /lost/.test(m[4] || '') ? '#dc2626' : '#475569')).join('');
     const code = leg.status != null ? `<span class="mono">${esc(leg.status)}</span> ` : '';
     const reason = callsReason(leg);
     const reasonColor = reason === 'in progress' ? '#1d4ed8' : (leg.answered_at ? '#047857' : '#b91c1c');
-    const extra = [leg.kind && leg.kind !== 'call' ? esc(leg.kind) : '', callsQos(leg)].filter(Boolean).join(' · ');
+    const extra = [leg.kind && leg.kind !== 'call' ? esc(leg.kind) : '', callsQuality(leg), callsQos(leg)].filter(Boolean).join(' · ');
     const top = index === 0 ? 'border-top:2px solid var(--border)' : '';
     return `
     <tr style="cursor:default;${top}">
@@ -2091,9 +2141,17 @@ async function callsOpen(encId) {
           ${field('call link', esc(leg.call_link))}
           ${field('room', esc(leg.room))}
           ${field('relayed by', esc(leg.relayed_by))}
+          ${leg.ended_at ? '' : field('live', esc(Object.entries(callsLive(leg)).filter(([m, t]) => t).sort().map(([m, t]) => `${m} ${t}`).join('; ')))}
+          ${field('quality', callsQuality(leg))}
+          ${field('RTT', Object.keys(leg.rtt_ms || {}).sort().map(k => `${esc(k)} ${Number(leg.rtt_ms[k]).toFixed(0)} ms`).join(', '))}
+          ${field('jitter', Object.keys(leg.jitter_ms || {}).sort().map(k => `${esc(k)} ${Number(leg.jitter_ms[k]).toFixed(0)} ms`).join(', '))}
+          ${field('loss out', Object.keys(leg.loss_out_pct || {}).sort().map(k => `${esc(k)} ${Number(leg.loss_out_pct[k]).toFixed(1)}%`).join(', '))}
+          ${field('bandwidth', Array.from(new Set([...Object.keys(leg.kbps_in || {}), ...Object.keys(leg.kbps_out || {})])).sort().map(k =>
+                `${esc(k)} ${(leg.kbps_in || {})[k] != null ? Number(leg.kbps_in[k]).toFixed(0) : '?'}/${(leg.kbps_out || {})[k] != null ? Number(leg.kbps_out[k]).toFixed(0) : '?'} kb/s in/out`).join(', '))}
           ${field('QoS', [callsQos(leg), esc(leg.qos_conclusion || '')].filter(Boolean).join(' — '))}
           ${field('leg', esc(leg.leg))}
         </table>
+        ${leg.quality_summary ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:13px;color:#475569">Quality report</summary><pre class="mono" style="font-size:11px;white-space:pre-wrap">${esc(JSON.stringify(leg.quality_summary, null, 2))}</pre></details>` : ''}
         ${leg.qos_summary ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-size:13px;color:#475569">QoS summary</summary><pre class="mono" style="font-size:11px;white-space:pre-wrap">${esc(JSON.stringify(leg.qos_summary, null, 2))}</pre></details>` : ''}
       </div>`;
   }).join('');
