@@ -10,6 +10,7 @@ from application.notification import IObserver, NotificationCenter, Notification
 from application.python import Null
 from application.system import unlink
 from sipsimple.configuration.settings import SIPSimpleSettings
+from sipsimple.payloads.imdn import IMDNDocument
 from sipsimple.streams.msrp.chat import CPIMPayload, CPIMParserError
 from sipsimple.threading import run_in_thread
 from twisted.internet import defer, reactor
@@ -23,11 +24,12 @@ from sylk.session import IllegalStateError
 from .audio_level_udp import AudioLevelUDPClient
 from .configuration import GeneralConfig
 from .datatypes import FileTransferData
+from .models import sylkrtc
 from .file_locations import FileLocations
 from .file_proxy import fetch_transfer
 from .cdr import CallRecords
 from .videoroom_home import VideoroomHomes
-from .sip_backends.sipsimple import SIPSimpleBackend, contact_token
+from .sip_backends.sipsimple import SIPSimpleBackend, contact_token, find_contact
 from .sip_handlers import FileTransferHandler, MessageHandler
 from .logger import log, messaging_log, addressbook_log, file_transfers_log, LogCategories, QUIET_CONTENT_TYPES
 from .errors import StorageError
@@ -456,9 +458,11 @@ class WebRTCGatewayApplication(SylkApplication):
             # A MESSAGE the proxy forked to the contact of a WebRTC client account
             # using the sipsimple SIP backend. Messages reach the clients through
             # the message storage, from the copy sent to this server, so like the
-            # Janus SIP plugin does for its contacts, accept it and drop it.
-            messaging_log.debug('dropping SIP MESSAGE sent to WebRTC client contact %s' % data.request_uri)
+            # Janus SIP plugin does for its contacts, accept it -- not storing it:
+            # the node that got the storage copy told only the devices connected
+            # to it, so the copy tells this connection's client live.
             message_request.answer(200)
+            self._forked_to_contact(data)
             return
         content_type = data.headers.get('Content-Type', Null).content_type
         from_header = data.headers.get('From', Null)
@@ -513,6 +517,61 @@ class WebRTCGatewayApplication(SylkApplication):
 
         message_handler = MessageHandler()
         message_handler.incoming_message(data)
+
+    # What a forked copy passes on: messages the clients show, and IMDNs. Not the
+    # requests a SylkServer acts on (sylk-api-*), the own device requests, nor
+    # what is never journalled.
+    FORKED_SKIPPED_CONTENT_TYPES = ('application/im-iscomposing+xml', 'application/sylk-storage-changed')
+
+    def _forked_to_contact(self, data):
+        """A MESSAGE the proxy forked to a contact of this node's WebRTC client: told live to that client."""
+        account = find_contact(data.request_uri)
+        if account is None or account.handler.state != 'started':
+            return
+        content_type = data.headers.get('Content-Type', Null).content_type
+        from_header, to_header = data.headers.get('From', Null), data.headers.get('To', Null)
+        if content_type != 'message/cpim' or Null in (from_header, to_header) or not data.body:
+            return  # only CPIM copies carry the Message-ID the client knows the message by
+        sender = '%s@%s' % (from_header.uri.user, from_header.uri.host)
+        destination = '%s@%s' % (to_header.uri.user, to_header.uri.host)
+        replicated = data.headers.get('X-Replicated-Message', Null) is not Null
+        if from_header.uri.user == 'sylkserver' or account.account_info.id != (sender if replicated else destination):
+            return
+        handler = MessageHandler()
+        handler.content_type, handler.body = content_type, data.body
+        handler.from_header, handler.to_header = from_header, to_header
+        handler.content_encoding = data.headers.get('Content-Encoding', Null).body
+        try:
+            parsed = handler._parse_message()
+        except Exception as e:
+            messaging_log.warning('Forked message from %s to %s not understood: %s' % (sender, destination, e))
+            return
+        if parsed is None or parsed.content_type in self.FORKED_SKIPPED_CONTENT_TYPES or parsed.content_type.startswith('application/sylk-api-'):
+            return
+        if parsed.content_type in MessageHandler.OWN_DEVICE_REQUESTS:
+            return
+        if replicated:
+            if parsed.content_type == IMDNDocument.content_type:
+                return
+            content = sylkrtc.AccountMessageRequest(transaction='1', account=sender, uri=destination, message_id=parsed.message_id,
+                                                    content=parsed.content, content_type=parsed.content_type,
+                                                    timestamp=str(parsed.timestamp), server_generated=True, metadata=parsed.metadata)
+            event = sylkrtc.AccountSyncEvent(account=sender, type='message', action='add', content=content)
+        elif parsed.content_type == IMDNDocument.content_type:
+            try:
+                document = IMDNDocument.parse(parsed.content)
+                event = sylkrtc.AccountDispositionNotificationEvent(account=destination, state=str(document.notification.status),
+                                                                    message_id=document.message_id.value, message_timestamp=str(document.datetime),
+                                                                    timestamp=str(parsed.timestamp), code=200, reason='')
+            except Exception as e:
+                messaging_log.warning('Forked IMDN from %s to %s not understood: %s' % (sender, destination, e))
+                return
+        else:
+            event = sylkrtc.AccountMessageEvent(account=destination, sender=parsed.sender, content=parsed.content,
+                                                content_type=parsed.content_type, timestamp=str(parsed.timestamp),
+                                                disposition_notification=parsed.disposition, message_id=parsed.message_id,
+                                                metadata=parsed.metadata)
+        account.handler.post_backend_event(account.handler.forked_message, account.account_info.id, event, replicated)
 
     def _answer_public_key_lookup(self, message_request, data, account):
         """A public key lookup is answered with what the server keeps, so a client can tell

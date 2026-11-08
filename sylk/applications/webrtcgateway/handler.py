@@ -1477,6 +1477,11 @@ class SipFocusReferralHandler(object):
         self._channel.send(notification)
 
 
+# The messages a client sends that are also sent, as a replicated copy, to its
+# account's own contacts: what its other devices show as sent.
+REPLICATED_CONTENT_TYPES = ('text/plain', 'text/html', 'application/sylk-file-transfer', 'application/sylk-location-sharing')
+
+
 # noinspection PyPep8Naming
 @implementer(IObserver)
 class ConnectionHandler(object):
@@ -1503,6 +1508,10 @@ class ConnectionHandler(object):
         self.sip_instance_id = uuid.uuid5(uuid.NAMESPACE_URL, 'sylk-webrtc-device:{}'.format(self.device_id))
         self.janus_session = None      # type: Optional[JanusSession]
         self.accounts_map = {}         # account ID -> account
+        # The message events sent to the client, so a forked SIP copy of one (see
+        # WebRTCGatewayApplication._forked_to_contact) is not sent again:
+        self._outgoing_sent = deque(maxlen=256)    # message IDs of its account's own messages
+        self._incoming_sent = deque(maxlen=256)    # ('message', ID) and ('imdn', ID, state) of those it got
         self.devices_map = {}          # device ID -> account
         self.connections_map = {}      # peer connection -> account
         self.sip_backends = {}         # SIP backend name -> SIPBackend (created on demand)
@@ -1908,7 +1917,7 @@ class ConnectionHandler(object):
         self.log.messaging.debug('DNS lookup for SIP message proxy for {} yielded {}'.format(uri, route))
         return route
 
-    def _send_sip_message(self, account, uri, message_id, content, content_type='text/plain', timestamp=None, add_disposition=True, skip_journal=False, metadata=None):
+    def _send_sip_message(self, account, uri, message_id, content, content_type='text/plain', timestamp=None, add_disposition=True, skip_journal=False, metadata=None, replicate=False):
         route = self._lookup_sip_target_route(uri, sender=account.id)
         sip_uri = SIPURI.parse('sip:%s' % uri)
         if route:
@@ -1963,6 +1972,10 @@ class ConnectionHandler(object):
             notification_center.add_observer(self, sender=message_request)
             #self._message_queue.append((message_id, content, content_type))
             message_request.send()
+            if replicate:
+                # the same CPIM to the account's own contacts, through the proxy: its
+                # devices on other nodes (and its SIP devices) see what it sent
+                MessageHandler().outgoing_replicated_message(str(sip_uri), payload, content_type=content_type, identity=str(from_uri))
 
     def _send_simple_sip_message(self, account, uri, content, content_type='text/plain', message_id=None):
         route = self._lookup_sip_target_route(uri, sender=str(account))
@@ -1992,6 +2005,8 @@ class ConnectionHandler(object):
             except KeyError:
                 pass
             else:
+                if getattr(event, 'type', None) == 'message' and getattr(event, 'action', None) == 'add':
+                    connection_handler._outgoing_sent.append(event.content.message_id)
                 connection_handler.send(event)
 
     def _send_in_dialog_sip_message(self, session, message_id, content, content_type='text/plain', timestamp=None, add_disposition=True, metadata=None):
@@ -2325,7 +2340,9 @@ class ConnectionHandler(object):
                         metadata=metadata)
 
         self.log.messaging.info('sending {content_type} message {message_id} to {uri}'.format(message_id=message_id, content_type=content_type, uri=uri))
-        self._send_sip_message(account_info, uri, message_id, content, content_type, timestamp=timestamp, skip_journal=skip_journal, add_disposition=not skip_disposition, metadata=metadata)
+        self._outgoing_sent.append(message_id)     # its replicated copy comes back to this connection's contact too
+        replicate = not skip_journal and content_type in REPLICATED_CONTENT_TYPES
+        self._send_sip_message(account_info, uri, message_id, content, content_type, timestamp=timestamp, skip_journal=skip_journal, add_disposition=not skip_disposition, metadata=metadata, replicate=replicate)
 
         event = sylkrtc.AccountSyncEvent(account=account_info.id, type='message', action='add', content=request)
         self._fork_event_to_online_accounts(account_info, event)
@@ -4637,6 +4654,10 @@ class ConnectionHandler(object):
             return
 
         message = notification.data.message
+        key = ('imdn', message.message_id, message.state)
+        if key in self._incoming_sent:
+            return
+        self._incoming_sent.append(key)
         self.log.messaging.debug('received IMDN {status} message {message_id} from {originator.uri}'.format(message_id=message.message_id, status=message.state, originator=notification.data.sender))
         self.send(message)
 
@@ -4650,6 +4671,10 @@ class ConnectionHandler(object):
             return
 
         message = notification.data
+        key = ('message', message.message_id)
+        if key in self._incoming_sent:
+            return
+        self._incoming_sent.append(key)
         self.log.messaging.info('received {content_type} message {message_id} from {originator.uri}'.format(message_id=message.message_id, content_type=message.content_type, originator=message.sender))
         self.send(message)
 
@@ -4663,8 +4688,34 @@ class ConnectionHandler(object):
             return
 
         message = notification.data
+        if message.content.message_id in self._outgoing_sent:
+            return
+        self._outgoing_sent.append(message.content.message_id)
         self.log.messaging.info('received outgoing {content_type} message {message_id} to {destination}'.format(message_id=message.content.message_id, content_type=message.content.content_type, destination=message.content.uri))
         self.send(message)
+
+    def forked_message(self, account_id, event, outgoing):
+        """A message from a SIP copy the proxy forked to this connection's contact: one the
+        account sent itself (outgoing, a replicated copy) or one it got. The copy sent to a
+        SylkServer stored it (maybe on another node, telling only the devices connected
+        there): the client is only told, once -- this node may have told it already."""
+        account_info = self.accounts_map.get(account_id)
+        if account_info is None or not account_info.auth_state:
+            return
+        if isinstance(event, sylkrtc.AccountDispositionNotificationEvent):
+            key, sent = ('imdn', event.message_id, event.state), self._incoming_sent
+            text = 'received IMDN {} message {} (forked copy)'.format(event.state, event.message_id)
+        elif outgoing:
+            key, sent = event.content.message_id, self._outgoing_sent
+            text = 'received outgoing {} message {} to {} (replicated copy)'.format(event.content.content_type, event.content.message_id, event.content.uri)
+        else:
+            key, sent = ('message', event.message_id), self._incoming_sent
+            text = 'received {} message {} from {} (forked copy)'.format(event.content_type, event.message_id, event.sender.uri)
+        if key in sent:
+            return
+        sent.append(key)
+        self.log.messaging.info(text)
+        self.send(event)
 
     def _NH_SIPApplicationGotAccountRemoveMessage(self, notification):
         try:
