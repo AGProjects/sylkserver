@@ -194,6 +194,13 @@ def reason(row):
 
 
 LOSS_SHOWN = 0.3     # % of packets lost from which the listing shows it
+
+
+def pct(value):
+    """A loss in %: '1.2%', 'none' when it rounds to 0, '?' when unknown."""
+    if value is None:
+        return '?'
+    return 'none' if round(value, 1) == 0 else f'{value:.1f}%'
 LIVE_STALE = 12      # seconds after which a live sample is marked old (Janus stats_period is 5 by default)
 
 
@@ -221,7 +228,7 @@ def live_media(row):
             parts.append('in {} out {} kb/s'.format(*('{:.0f}'.format(stats[key]) if key in stats else '?' for key in ('kbps_in', 'kbps_out'))))
         now, total = stats.get('loss_pct_now'), stats.get('loss_pct_total')
         if (now or 0) > LOSS_SHOWN or (total or 0) > LOSS_SHOWN:
-            parts.append('{} lost ({} all)'.format(f'{now:.1f}%' if now is not None else '?', f'{total:.1f}%' if total is not None else '?'))
+            parts.append('{} lost ({} all)'.format(pct(now), pct(total)))
         if stats.get('age', 0) > LIVE_STALE:
             parts.append('{:.0f}s old'.format(stats['age']))
         texts[medium] = ', '.join(parts)
@@ -276,13 +283,32 @@ def media_line(row):
     return ', '.join(parts)
 
 
+# a leg's lines in the colour of its quality grade, in a terminal (not when piped, nor with NO_COLOR)
+QUALITY_COLORS = {'good': '\033[32m', 'medium': '\033[33m', 'bad': '\033[31m'}
+COLOR_RESET = '\033[0m'
+
+
+def colored(text, grade):
+    # the real stdout: --live builds each screen in a buffer before writing it
+    if grade not in QUALITY_COLORS or not sys.__stdout__.isatty() or os.environ.get('NO_COLOR'):
+        return text
+    return QUALITY_COLORS[grade] + text + COLOR_RESET
+
+
+def quality_pct(mos):
+    """The MOS as a share of its range, 1 (bad) to 4.5 (the best a call gets): 4.38 -> 97%."""
+    return max(0, min(100, round((mos - 1) / 3.5 * 100))) if mos is not None else None
+
+
 def quality(row):
-    """'good R 90 MOS 4.35': the grade of a webrtc leg's media at its end (docs/CALL-RECORDS.md, Call quality)."""
+    """'good 97% (R 92, MOS 4.38)': the grade of a webrtc leg's media at its end (docs/CALL-RECORDS.md, Call quality)."""
     grade = getattr(row, 'quality', None)
     if not grade:
         return ''
     r, score = getattr(row, 'quality_r', None), getattr(row, 'quality_mos', None)
-    return ' '.join(part for part in (grade, f'R {r:.0f}' if r is not None else '', f'MOS {score:.2f}' if score is not None else '') if part)
+    detail = ', '.join(part for part in (f'R {r:.0f}' if r is not None else '', f'MOS {score:.2f}' if score is not None else '') if part)
+    share = quality_pct(score)
+    return ' '.join(part for part in (grade, f'{share}%' if share is not None else '', f'({detail})' if detail else '') if part)
 
 
 def averages(row, medium):
@@ -298,7 +324,7 @@ def averages(row, medium):
     if rtt is not None:
         parts.append(f'rtt {rtt:.0f} ms')
     if (loss_in or 0) > LOSS_SHOWN or (loss_out or 0) > LOSS_SHOWN:
-        parts.append('{}/{} lost in/out'.format(*(f'{loss:.1f}%' if loss is not None else '?' for loss in (loss_in, loss_out))))
+        parts.append('{}/{} lost in/out'.format(pct(loss_in), pct(loss_out)))
     if kbps_in is not None or kbps_out is not None:
         parts.append('{}/{} kb/s'.format(*(f'{kbps:.0f}' if kbps is not None else '?' for kbps in (kbps_in, kbps_out))))
     return ', '.join(parts)
@@ -307,7 +333,7 @@ def averages(row, medium):
 def qos(row):
     if not row.qos_evaluation and row.qos_loss_pct is None:
         return ''
-    loss = f' {row.qos_loss_pct:.1f}% loss' if row.qos_loss_pct is not None else ''
+    loss = (' no loss' if pct(row.qos_loss_pct) == 'none' else f' {pct(row.qos_loss_pct)} loss') if row.qos_loss_pct is not None else ''
     return f'{row.qos_evaluation or "?"}{loss}'
 
 
@@ -549,9 +575,10 @@ def list_legs(source, options, rows=None):
         if row.call_id == previous:
             values = [''] + values[1:]      # the next leg of the same call
         previous = row.call_id
-        print(line(values))
+        grade = getattr(row, 'quality', None)
+        print(colored(line(values), grade))
         for media_values in media:
-            print(line(media_values))
+            print(colored(line(media_values), grade))
 
 
 def show_call(source, call_id, options):
@@ -578,7 +605,7 @@ def show_call(source, call_id, options):
             ('result', outcome(row)),
             ('media' if connected else 'offered', '+'.join(sorted(row.media or []))),
             ('encryption', ', '.join(f'{media} {kind}' for media, kind in sorted((getattr(row, 'encryption', None) or {}).items())) if connected else ''),
-            ('loss in', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
+            ('loss in', ', '.join(f'{media} {pct(value)}' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
             ('live', '; '.join(f'{media} {text}' for media, text in sorted(live_media(row).items()) if text) if row.ended_at is None else ''),
             ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items())) if connected else ''),
             ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items())) if connected else ''),
@@ -593,7 +620,7 @@ def show_call(source, call_id, options):
             ('quality', quality(row)),
             ('RTT', ', '.join(f'{media} {value:.0f} ms' for media, value in sorted((getattr(row, 'rtt_ms', None) or {}).items()))),
             ('jitter', ', '.join(f'{media} {value:.0f} ms' for media, value in sorted((getattr(row, 'jitter_ms', None) or {}).items()))),
-            ('loss out', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_out_pct', None) or {}).items()))),
+            ('loss out', ', '.join(f'{media} {pct(value)}' for media, value in sorted((getattr(row, 'loss_out_pct', None) or {}).items()))),
             ('bandwidth', ', '.join('{} {}/{} kb/s in/out'.format(media, *(f'{kbps:.0f}' if kbps is not None else '?' for kbps in
                                                                           (dict(getattr(row, 'kbps_in', None) or {}).get(media), dict(getattr(row, 'kbps_out', None) or {}).get(media))))
                                     for media in sorted(set(getattr(row, 'kbps_in', None) or {}) | set(getattr(row, 'kbps_out', None) or {})))),

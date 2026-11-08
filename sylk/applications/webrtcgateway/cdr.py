@@ -433,12 +433,48 @@ class SessionCallRecord(object):
         if not streams:
             return      # keep what was learned (the streams are gone at the end of some sessions)
         self.leg.media = {stream.type for stream in streams}
-        self.leg.remote_rtp.update({stream.type: '{}:{}'.format(stream.remote_rtp_address, stream.remote_rtp_port)
-                                    for stream in streams if stream.type in ('audio', 'video') and getattr(stream, 'remote_rtp_address', None)})
-        self.leg.local_rtp.update({stream.type: '{}:{}'.format(stream.local_rtp_address, stream.local_rtp_port)
-                                   for stream in streams if stream.type in ('audio', 'video') and getattr(stream, 'local_rtp_address', None)})
+        for stream in streams:
+            if stream.type not in ('audio', 'video'):
+                continue
+            remote = self._endpoint(stream, 'remote')
+            if remote:
+                self.leg.remote_rtp[stream.type] = remote
+            local = self._endpoint(stream, 'local')
+            if local:
+                self.leg.local_rtp[stream.type] = local
         self.leg.encryption.update({stream.type: kind for stream, kind in ((stream, encryption_type(stream)) for stream in streams) if kind})
         self._loss(streams)
+
+    def _endpoint(self, stream, side):
+        """'ip:port' of a stream's RTP, side 'remote' or 'local', or None while either is unknown.
+        The stream's own property first; for the remote side, when its port is not known yet (it
+        can be None while the address is), the RTP transport's received and SDP ports, then the
+        m= line of the remote SDP."""
+        address = getattr(stream, '{}_rtp_address'.format(side), None)
+        port = getattr(stream, '{}_rtp_port'.format(side), None)
+        if side == 'remote' and (not address or not port):
+            transport = getattr(stream, '_rtp_transport', None)
+            for suffix in ('received', 'sdp'):
+                address = address or getattr(transport, 'remote_rtp_address_{}'.format(suffix), None)
+                port = port or getattr(transport, 'remote_rtp_port_{}'.format(suffix), None)
+            if not address or not port:
+                sdp_address, sdp_port = self._sdp_endpoint(stream)
+                address, port = address or sdp_address, port or sdp_port
+        if not address or not port:
+            return None
+        return '{}:{}'.format(_text(address), port)
+
+    def _sdp_endpoint(self, stream):
+        """(address, port) of a stream's line in the remote SDP of the session, (None, None) when not there."""
+        try:
+            sdp = self.session._invitation.sdp.active_remote
+            media = sdp.media[stream.index]
+        except (AttributeError, IndexError, TypeError):
+            return None, None
+        if not media.port:
+            return None, None
+        connection = media.connection if getattr(media, 'connection', None) is not None else getattr(sdp, 'connection', None)
+        return (_text(connection.address) if connection is not None else None), media.port
 
     def _loss(self, streams):
         loss = {}

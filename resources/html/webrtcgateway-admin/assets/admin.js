@@ -306,7 +306,7 @@ function showDashboard(username) {
               <th>Result</th>
             </tr></thead>
             <tbody id="callsBody">
-              <tr><td colspan="7" class="empty">Loading…</td></tr>
+              <tr style="cursor:default"><td colspan="7" class="empty">Loading…</td></tr>
             </tbody>
           </table>
         </div>
@@ -1903,6 +1903,12 @@ function callsClient(ua) {
   return text.length > 36 ? text.slice(0, 35) + '…' : text;
 }
 
+// a loss in %: '1.2%', 'none' when it rounds to 0, '?' when unknown
+function callsPct(value) {
+  if (value == null) return '?';
+  return Number(value).toFixed(1) === '0.0' ? 'none' : Number(value).toFixed(1) + '%';
+}
+
 const CALLS_LIVE_STALE = 12;   // seconds after which a live sample is marked old (Janus stats_period is 5 by default)
 
 // {medium: 'in 32 out 33 kb/s, 4.0% lost (2.0% all)'}: the live statistics of a leg in progress, as its
@@ -1920,7 +1926,7 @@ function callsLive(leg) {
     const n = (v, d) => v != null ? Number(v).toFixed(d) : '?';
     if (t.kbps_in != null || t.kbps_out != null) parts.push(`in ${n(t.kbps_in, 0)} out ${n(t.kbps_out, 0)} kb/s`);
     if ((t.loss_pct_now || 0) > CALLS_LOSS_SHOWN || (t.loss_pct_total || 0) > CALLS_LOSS_SHOWN)
-      parts.push(`${n(t.loss_pct_now, 1)}% lost (${n(t.loss_pct_total, 1)}% all)`);
+      parts.push(`${callsPct(t.loss_pct_now)} lost (${callsPct(t.loss_pct_total)} all)`);
     if ((t.age || 0) > CALLS_LIVE_STALE) parts.push(`${n(t.age, 0)}s old`);
     texts[m] = parts.join(', ');
   });
@@ -1935,18 +1941,24 @@ function callsAverages(leg, m) {
   const n = (x, d) => x != null ? Number(x).toFixed(d) : '?';
   const parts = [];
   if (rtt != null) parts.push(`rtt ${n(rtt, 0)} ms`);
-  if ((lossIn || 0) > CALLS_LOSS_SHOWN || (lossOut || 0) > CALLS_LOSS_SHOWN) parts.push(`${n(lossIn, 1)}%/${n(lossOut, 1)}% lost in/out`);
+  if ((lossIn || 0) > CALLS_LOSS_SHOWN || (lossOut || 0) > CALLS_LOSS_SHOWN) parts.push(`${callsPct(lossIn)}/${callsPct(lossOut)} lost in/out`);
   if (kIn != null || kOut != null) parts.push(`${n(kIn, 0)}/${n(kOut, 0)} kb/s`);
   return parts.join(', ');
 }
 
 const CALLS_QUALITY_COLORS = { good: '#047857', medium: '#b45309', bad: '#b91c1c' };
+// the row of a leg with a quality: a pale background and a bar on its left edge in the grade's colour
+const CALLS_QUALITY_TINTS = { good: '#f0fdf4', medium: '#fffbeb', bad: '#fef2f2' };
+const CALLS_QUALITY_BARS = { good: '#16a34a', medium: '#d97706', bad: '#dc2626' };
 
-// 'good R 90 MOS 4.35' (coloured): the E-model grade of a webrtc leg's media (docs/CALL-RECORDS.md, Call quality)
+// 'good 97% (R 92, MOS 4.38)' (coloured): the E-model grade of a webrtc leg's media (docs/CALL-RECORDS.md,
+// Call quality); the % is the MOS as a share of its range, 1 (bad) to 4.5 (the best a call gets)
 function callsQuality(leg) {
   if (!leg.quality) return '';
-  const text = [leg.quality, leg.quality_r != null ? 'R ' + Number(leg.quality_r).toFixed(0) : '',
-                leg.quality_mos != null ? 'MOS ' + Number(leg.quality_mos).toFixed(2) : ''].filter(Boolean).join(' ');
+  const share = leg.quality_mos != null ? Math.max(0, Math.min(100, Math.round((leg.quality_mos - 1) / 3.5 * 100))) + '%' : '';
+  const detail = [leg.quality_r != null ? 'R ' + Number(leg.quality_r).toFixed(0) : '',
+                  leg.quality_mos != null ? 'MOS ' + Number(leg.quality_mos).toFixed(2) : ''].filter(Boolean).join(', ');
+  const text = [leg.quality, share, detail ? '(' + detail + ')' : ''].filter(Boolean).join(' ');
   return `<span style="color:${CALLS_QUALITY_COLORS[leg.quality] || '#475569'};font-weight:600">${esc(text)}</span>`;
 }
 
@@ -1968,7 +1980,7 @@ function callsMedia(leg) {
 
 function callsQos(leg) {
   if (!leg.qos_evaluation && leg.qos_loss_pct == null) return '';
-  return `QoS ${esc(leg.qos_evaluation || '?')}${leg.qos_loss_pct != null ? ' ' + Number(leg.qos_loss_pct).toFixed(1) + '% loss' : ''}`;
+  return `QoS ${esc(leg.qos_evaluation || '?')}${leg.qos_loss_pct != null ? (callsPct(leg.qos_loss_pct) === 'none' ? ' no loss' : ' ' + callsPct(leg.qos_loss_pct) + ' loss') : ''}`;
 }
 
 function callsSmall(text, color) {
@@ -2071,7 +2083,7 @@ async function loadCalls() {
   $('callsCount').textContent = `${calls.size} call${calls.size === 1 ? '' : 's'}, ${legs.length} leg${legs.length === 1 ? '' : 's'}` +
     (j.scope === 'active' ? ' in progress' : '') + (j.limited ? ` (newest ${j.limit}, raise the limit for more)` : '');
   if (!legs.length) {
-    body.innerHTML = `<tr><td colspan="7" class="empty">${j.scope === 'active' ? 'No calls in progress.' : 'No calls.'}</td></tr>`;
+    body.innerHTML = `<tr style="cursor:default"><td colspan="7" class="empty">${j.scope === 'active' ? 'No calls in progress.' : 'No calls.'}</td></tr>`;
     return;
   }
   body.innerHTML = ordered.map(group => group.map((leg, index) => {
@@ -2085,9 +2097,11 @@ async function loadCalls() {
     const reasonColor = reason === 'in progress' ? '#1d4ed8' : (leg.answered_at ? '#047857' : '#b91c1c');
     const extra = [leg.kind && leg.kind !== 'call' ? esc(leg.kind) : '', callsQuality(leg), callsQos(leg)].filter(Boolean).join(' · ');
     const top = index === 0 ? 'border-top:2px solid var(--border)' : '';
+    const tint = CALLS_QUALITY_TINTS[leg.quality] ? `;background:${CALLS_QUALITY_TINTS[leg.quality]}` : '';
+    const bar = CALLS_QUALITY_BARS[leg.quality] ? `;box-shadow:inset 4px 0 0 ${CALLS_QUALITY_BARS[leg.quality]}` : '';
     return `
-    <tr style="cursor:default;${top}">
-      <td class="mono" style="font-size:12px;white-space:nowrap">${index === 0 ? esc(callsTime(leg.started_at)) : ''}${callsSmall(esc(leg.node || ''))}</td>
+    <tr style="cursor:default;${top}${tint}" title="${leg.quality ? 'call quality: ' + esc(leg.quality) : ''}">
+      <td class="mono" style="font-size:12px;white-space:nowrap${bar}">${index === 0 ? esc(callsTime(leg.started_at)) : ''}${callsSmall(esc(leg.node || ''))}</td>
       <td style="white-space:nowrap"><a href="#" class="mono" style="font-size:11px" onclick="return callsOpen('${encodeURIComponent(leg.call_id)}')">${esc(leg.call_id)}</a>${callsSmall(esc(callsClient(leg.user_agent)), '#475569')}</td>
       <td style="white-space:nowrap"><div>${esc(leg.app || '')} ${esc(leg.direction || leg.kind || '')}</div>${kinds}</td>
       <td><div class="mono" style="font-size:12px">${esc(leg.account || '')}</div>${accountSide}</td>
@@ -2117,7 +2131,7 @@ async function callsOpen(encId) {
       <button class="btn btn-light" style="float:right" onclick="$('callDetail').innerHTML=''">Close</button></div>`;
     return false;
   }
-  const field = (name, value) => value ? `<tr><td style="color:#64748b;white-space:nowrap;padding:3px 12px 3px 0">${esc(name)}</td><td class="mono" style="font-size:12px;padding:3px 0">${value}</td></tr>` : '';
+  const field = (name, value) => value ? `<tr style="cursor:default"><td style="color:#64748b;white-space:nowrap;padding:3px 12px 3px 0">${esc(name)}</td><td class="mono" style="font-size:12px;padding:3px 0">${value}</td></tr>` : '';
   const pairs = obj => Object.keys(obj || {}).sort().map(k => `${esc(k)} ${esc(obj[k])}`).join(', ');
   const legs = j.legs.map(leg => {
     const connected = !(!leg.answered_at && leg.ended_at);    // false: never connected, its media only offered
@@ -2125,7 +2139,7 @@ async function callsOpen(encId) {
       ? 'answered' + (callsReason(leg) !== 'answered' ? ', ' + callsReason(leg).charAt(0).toLowerCase() + callsReason(leg).slice(1) : '')
       : [leg.status, callsReason(leg)].filter(v => v != null && v !== '').join(' ');
     const sideA = leg.app === 'webrtc' ? 'client' : 'caller RTP', sideB = leg.app === 'webrtc' ? 'server RTP' : 'caller RTP';
-    const loss = Object.keys(leg.loss_pct || {}).sort().map(k => `${esc(k)} ${Number(leg.loss_pct[k]).toFixed(1)}%`).join(', ');
+    const loss = Object.keys(leg.loss_pct || {}).sort().map(k => `${esc(k)} ${callsPct(leg.loss_pct[k])}`).join(', ');
     return `
       <div style="margin-top:12px">
         <div style="font-weight:600">${esc(leg.direction || '')} ${esc(leg.kind || '')} leg of ${esc(leg.account || '?')}
@@ -2154,7 +2168,7 @@ async function callsOpen(encId) {
           ${field('quality', callsQuality(leg))}
           ${field('RTT', Object.keys(leg.rtt_ms || {}).sort().map(k => `${esc(k)} ${Number(leg.rtt_ms[k]).toFixed(0)} ms`).join(', '))}
           ${field('jitter', Object.keys(leg.jitter_ms || {}).sort().map(k => `${esc(k)} ${Number(leg.jitter_ms[k]).toFixed(0)} ms`).join(', '))}
-          ${field('loss out', Object.keys(leg.loss_out_pct || {}).sort().map(k => `${esc(k)} ${Number(leg.loss_out_pct[k]).toFixed(1)}%`).join(', '))}
+          ${field('loss out', Object.keys(leg.loss_out_pct || {}).sort().map(k => `${esc(k)} ${callsPct(leg.loss_out_pct[k])}`).join(', '))}
           ${field('bandwidth', Array.from(new Set([...Object.keys(leg.kbps_in || {}), ...Object.keys(leg.kbps_out || {})])).sort().map(k =>
                 `${esc(k)} ${(leg.kbps_in || {})[k] != null ? Number(leg.kbps_in[k]).toFixed(0) : '?'}/${(leg.kbps_out || {})[k] != null ? Number(leg.kbps_out[k]).toFixed(0) : '?'} kb/s in/out`).join(', '))}
           ${field('QoS', [callsQos(leg), esc(leg.qos_conclusion || '')].filter(Boolean).join(' — '))}
