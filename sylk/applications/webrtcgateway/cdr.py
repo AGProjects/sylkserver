@@ -321,6 +321,10 @@ class SessionCallRecord(object):
             display_name = session.remote_identity.display_name
         except AttributeError:
             caller = service = display_name = None
+        if kind == 'bridge' or caller == service:
+            # the audio bridge of a video room calls into the room as the room
+            # itself: no account takes part, the leg is the room's own
+            caller = None
         self.leg = CallLeg(kind, session.call_id, 'incoming', account=caller, remote=service, room=room, app=app)
         self.leg.remote_display = _text(display_name) if display_name else None
         self.leg.call_id = session.call_id
