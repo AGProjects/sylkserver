@@ -10,8 +10,8 @@ the legs of a call together, newest call first.
   sylk-cdrs --day ... --active      with --day, --month or --account: only those in progress
   sylk-cdrs --app conference        only the legs of an application (webrtc, echo,
                                     playback, conference); combines with the above
-  sylk-cdrs <call-id>               one call: every leg in full, with its QoS
-  sylk-cdrs <call-id> --qos         ... and each leg's whole QoS summary
+  sylk-cdrs <call-id>               one call: every leg in full, with its QoS and call quality
+  sylk-cdrs <call-id> --qos         ... and each leg's whole QoS summary and quality report
   sylk-cdrs --live                  the calls in progress, redrawn every few seconds
                                     (--interval), reconnecting when the connection breaks;
                                     keys toggle the legs shown: i incoming, o outgoing,
@@ -204,6 +204,8 @@ def media_sides(row):
     def lost(medium):
         if medium in live:
             return live[medium]     # what Janus reports now, rather than what was last written
+        if averages(row, medium):
+            return averages(row, medium)    # a webrtc leg over the call, at its end
         # below LOSS_SHOWN it is noise: left out of the listing (the single-call view shows any)
         return f'{loss[medium]:.1f}% lost' if loss.get(medium, 0) > LOSS_SHOWN else ''
     if row.app == 'webrtc':
@@ -219,6 +221,34 @@ def media_line(row):
     parts = []
     for medium in sorted(set(row.media or []) | set(rtp)):
         parts.append(f'{medium} {side} RTP {rtp[medium]}' if medium in rtp else medium)
+    return ', '.join(parts)
+
+
+def quality(row):
+    """'good R 90 MOS 4.35': the grade of a webrtc leg's media at its end (docs/CALL-RECORDS.md, Call quality)."""
+    grade = getattr(row, 'quality', None)
+    if not grade:
+        return ''
+    r, score = getattr(row, 'quality_r', None), getattr(row, 'quality_mos', None)
+    return ' '.join(part for part in (grade, f'R {r:.0f}' if r is not None else '', f'MOS {score:.2f}' if score is not None else '') if part)
+
+
+def averages(row, medium):
+    """'rtt 45 ms, 0.5%/0.0% lost in/out, 32/32 kb/s': a medium of a webrtc leg over the call;
+    the loss only from LOSS_SHOWN in one direction; '' without the quality columns."""
+    def value(column):
+        return dict(getattr(row, column, None) or {}).get(medium)
+    rtt, loss_in, loss_out = value('rtt_ms'), value('loss_pct'), value('loss_out_pct')
+    kbps_in, kbps_out = value('kbps_in'), value('kbps_out')
+    if rtt is None and loss_out is None and kbps_in is None and kbps_out is None:
+        return ''
+    parts = []
+    if rtt is not None:
+        parts.append(f'rtt {rtt:.0f} ms')
+    if (loss_in or 0) > LOSS_SHOWN or (loss_out or 0) > LOSS_SHOWN:
+        parts.append('{}/{} lost in/out'.format(*(f'{loss:.1f}%' if loss is not None else '?' for loss in (loss_in, loss_out))))
+    if kbps_in is not None or kbps_out is not None:
+        parts.append('{}/{} kb/s'.format(*(f'{kbps:.0f}' if kbps is not None else '?' for kbps in (kbps_in, kbps_out))))
     return ', '.join(parts)
 
 
@@ -249,17 +279,19 @@ def as_dict(row):
             data[name] = dict(value)
         elif is_collection(value):
             data[name] = sorted(value)
-    if data.get('qos_summary'):
-        try:
-            data['qos_summary'] = json.loads(data['qos_summary'])
-        except ValueError:
-            pass
+    for name in ('qos_summary', 'quality_summary'):
+        if data.get(name):
+            try:
+                data[name] = json.loads(data[name])
+            except ValueError:
+                pass
     return data
 
 
 CSV_COLUMNS = ['call_id', 'started_at', 'answered_at', 'ended_at', 'duration', 'app', 'kind', 'direction', 'account',
                'remote', 'remote_display', 'node', 'status', 'reason', 'media', 'encryption', 'loss_pct', 'remote_rtp', 'local_rtp', 'client_ip', 'user_agent',
-               'sip_backend', 'call_link', 'room', 'relayed_by', 'leg']
+               'sip_backend', 'call_link', 'room', 'relayed_by', 'quality', 'quality_r', 'quality_mos', 'loss_out_pct', 'rtt_ms', 'jitter_ms',
+               'kbps_in', 'kbps_out', 'leg']
 
 
 def export(rows, path):
@@ -366,8 +398,9 @@ class Row(object):
         for name in self.TIMES:
             if data.get(name):
                 data[name] = datetime.datetime.fromisoformat(data[name])
-        if isinstance(data.get('qos_summary'), (dict, list)):
-            data['qos_summary'] = json.dumps(data['qos_summary'])
+        for name in ('qos_summary', 'quality_summary'):
+            if isinstance(data.get(name), (dict, list)):
+                data[name] = json.dumps(data[name])
         self.__dict__['_data'] = data
 
     def __getattr__(self, name):
@@ -435,7 +468,7 @@ def list_legs(source, options, rows=None):
               duration(row), row.status if row.status is not None else '', reason(row)] for row in legs]
     second = []     # per leg: one line per medium, the node and the extras on the first
     for row in legs:
-        extra = ', '.join(part for part in (row.kind if row.kind != 'call' else '', ('QoS ' + qos(row)) if qos(row) else '') if part)
+        extra = ', '.join(part for part in (row.kind if row.kind != 'call' else '', quality(row), ('QoS ' + qos(row)) if qos(row) else '') if part)
         node, agent = row.node or '', client_name(row.user_agent)
         lines = [[node if index == 0 else '', agent if index == 0 else '', crypto, medium, account_side, remote_side, loss, '', extra if index == 0 else '']
                  for index, (medium, crypto, account_side, remote_side, loss) in enumerate(media_sides(row))]
@@ -488,18 +521,26 @@ def show_call(source, call_id, options):
             ('call link', row.call_link),
             ('room', row.room),
             ('relayed by', row.relayed_by),
+            ('quality', quality(row)),
+            ('RTT', ', '.join(f'{media} {value:.0f} ms' for media, value in sorted((getattr(row, 'rtt_ms', None) or {}).items()))),
+            ('jitter', ', '.join(f'{media} {value:.0f} ms' for media, value in sorted((getattr(row, 'jitter_ms', None) or {}).items()))),
+            ('loss out', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_out_pct', None) or {}).items()))),
+            ('bandwidth', ', '.join('{} {}/{} kb/s in/out'.format(media, *(f'{kbps:.0f}' if kbps is not None else '?' for kbps in
+                                                                          (dict(getattr(row, 'kbps_in', None) or {}).get(media), dict(getattr(row, 'kbps_out', None) or {}).get(media))))
+                                    for media in sorted(set(getattr(row, 'kbps_in', None) or {}) | set(getattr(row, 'kbps_out', None) or {})))),
             ('QoS', ' -- '.join(part for part in (qos(row), row.qos_conclusion) if part)),
             ('leg', row.leg),
         ]
         for name, value in fields:
             if value:
                 print(f'    {name + ":":<13}{value}')
-        if options.qos and row.qos_summary:
-            try:
-                summary = json.dumps(json.loads(row.qos_summary), indent=2)
-            except ValueError:
-                summary = row.qos_summary
-            print('    QoS summary:\n' + '\n'.join('      ' + line for line in summary.splitlines()))
+        for title, text in (('QoS summary', row.qos_summary), ('Quality report', getattr(row, 'quality_summary', None))):
+            if options.qos and text:
+                try:
+                    text = json.dumps(json.loads(text), indent=2)
+                except ValueError:
+                    pass
+                print(f'    {title}:\n' + '\n'.join('      ' + line for line in text.splitlines()))
 
 
 LIVE_INTERVAL = 3       # seconds between two refreshes of --live
@@ -629,7 +670,7 @@ if __name__ == '__main__':
     parser.add_argument('--live', action='store_true', help='keep showing the calls in progress, refreshed, reconnecting when the connection breaks; keys toggle i(ncoming) o(utgoing) w(ebrtc) c(onference) e(cho) p(layback), a all, q quit')
     parser.add_argument('--interval', type=int, default=LIVE_INTERVAL, metavar='SECONDS', help=f'with --live: seconds between refreshes (default {LIVE_INTERVAL})')
     parser.add_argument('--app', choices=('webrtc', 'echo', 'playback', 'conference'), help='only the legs of this application')
-    parser.add_argument('--qos', action='store_true', help="with a Call-ID: each leg's whole QoS summary")
+    parser.add_argument('--qos', action='store_true', help="with a Call-ID: each leg's whole QoS summary and quality report")
     parser.add_argument('--limit', type=int, default=None, help='legs to show at most, the newest (default 10, with --live 1000)')
     parser.add_argument('--utc', action='store_true', help="show the times in UTC (default: this machine's time zone)")
     parser.add_argument('--json', action='store_true', help='print the rows as JSON')
