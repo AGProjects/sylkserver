@@ -28,6 +28,7 @@ from .models import sylkrtc
 from .file_locations import FileLocations
 from .file_proxy import fetch_transfer
 from .cdr import CallRecords
+from .janus_events import JanusEvents
 from .videoroom_home import VideoroomHomes
 from .sip_backends.sipsimple import SIPSimpleBackend, contact_token, find_contact
 from .sip_handlers import FileTransferHandler, MessageHandler
@@ -116,8 +117,10 @@ class WebRTCGatewayApplication(SylkApplication):
         self.clean_filetransfers()
         VideoroomHomes().start()   # ends rooms here whose home moved to another node
         CallRecords().start()      # ends the call legs a crashed run of this node left in progress
+        JanusEvents().start()      # the media statistics Janus pushes, for the calls in progress
 
     def stop(self):
+        JanusEvents().stop()
         CallRecords().stop()
         VideoroomHomes().stop()
         self.web_handler.stop()

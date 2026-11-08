@@ -15,11 +15,13 @@
 ; and hostname as the webrtcgateway). Use 0.0.0.0 to expose it.
 ; listen = 0.0.0.0:9810
 
-; Plain-HTTP loopback listener (127.0.0.1) for the co-located Janus to push
-; events to — the public listener may be HTTPS (cert CN won't match
-; 127.0.0.1), but internal Janus->qos-server comms stay on localhost HTTP.
-; Set to 0 to disable. Point sampleevh `backend` at http://127.0.0.1:<this>/janus-events.
-; local_http_port = 9809
+; Plain-HTTP loopback listener (127.0.0.1) for the Janus events and for
+; SylkServer (webrtcgateway.ini [General] qos_server_url) — the public listener
+; may be HTTPS (cert CN won't match 127.0.0.1), but internal comms stay on
+; localhost HTTP. Janus posts its events to SylkServer (127.0.0.1:9809,
+; webrtcgateway.ini [Janus] events_listen), which passes them on here.
+; Set to 0 to disable.
+; local_http_port = 9811
 
 ; Shared bearer token clients must present (Authorization: Bearer <token>,
 ; or ?token=). Leave empty to only answer requests from localhost.

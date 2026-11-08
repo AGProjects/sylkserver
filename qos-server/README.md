@@ -79,8 +79,11 @@ default `events`):
 
 ### `events` — Janus pushes (default, preferred)
 
-Janus' sample event handler POSTs events to the daemon's `/janus-events`
-endpoint; no polling. Per handle it assembles the SIP **Call-ID** (from plugin
+Janus' sample event handler POSTs events to SylkServer
+(`webrtcgateway.ini` `[Janus] events_listen`, default `127.0.0.1:9809`), which
+keeps the live media statistics of the calls and passes the events on to the
+daemon's `/janus-events` endpoint on its loopback listener (`local_http_port`,
+default 9811); no polling. Per handle it assembles the SIP **Call-ID** (from plugin
 events) and the **selected ICE pair** (from WebRTC events) and starts/stops the
 capture. If an event lacks the 5-tuple, a single `handle_info` admin lookup
 fills the gap (admin access optional but recommended).
@@ -92,12 +95,12 @@ default**):
    make sure `libjanus_sampleevh.so` isn't in its `disable` list).
 2. Copy `janus.eventhandler.sampleevh.jcfg.sample` to
    `/etc/janus/janus.eventhandler.sampleevh.jcfg`, set `enabled = true` and
-   `backend = "http://<this-host>:9810/janus-events"`.
+   `backend = "http://127.0.0.1:9809/janus-events"` (SylkServer).
 
 Then set `mode = events` in `qos-server.ini`.
 
 ```
-janus-events: listening for Janus event pushes at http://127.0.0.1:9810/janus-events ...
+janus-events: listening for Janus event pushes at http://127.0.0.1:9811/janus-events ...
 janus-events: call STARTED call_id=abc@ex.com 86.1.2.3:42744 <-> server:9002 -> capturing
 janus-events: call ENDED call_id=abc@ex.com -> capture finalized
 ```

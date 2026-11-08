@@ -152,7 +152,7 @@
 ; The sylk-qos-server of this node, on its localhost listener, and its
 ; auth_token if it has one. When set, the QoS summary of each answered call
 ; is added to the call's record (call_records tables)
-; qos_server_url = http://127.0.0.1:9809
+; qos_server_url = http://127.0.0.1:9811
 ; qos_server_token =
 
 ; SIP signalling backend used for the accounts of WebRTC clients:
@@ -208,6 +208,18 @@ api_secret = 0745f2f74f34451c89343afcdcae5809
 ; For 4XX codes, tipically a SIP Proxy will wait until other devices answer,
 ; for 6XX codes, tipically a SIP Proxy will end the call forking
 ; decline_code = 486
+
+; Loopback HTTP listener (host:port, or a port alone on 127.0.0.1) where the
+; Janus sample event handler posts its events, as set in
+; janus.eventhandler.sampleevh.jcfg:
+;   backend = "http://127.0.0.1:9809/janus-events"
+; (with broadcast = true in the events section of janus.jcfg). The media
+; statistics Janus reports every stats_period seconds (bandwidth, packet loss,
+; jitter, RTT) are kept in memory for the calls in progress, nothing is
+; written. Plain HTTP and unauthenticated: keep it on the loopback interface.
+; sylk-qos-server, which used to take this port, listens on 9811 (its
+; local_http_port). Set to none to disable.
+; events_listen = 127.0.0.1:9809
 
 
 [Cassandra]

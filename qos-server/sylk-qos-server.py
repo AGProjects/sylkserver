@@ -441,7 +441,7 @@ def load_config(config_dir):
         'listen': get('Server', 'listen', '0.0.0.0:9810'),
         # Plain-HTTP loopback listener so the co-located Janus can push events
         # over http://127.0.0.1 (the HTTPS cert CN won't match 127.0.0.1). 0 = off.
-        'local_http_port': getint('Server', 'local_http_port', 9809),
+        'local_http_port': getint('Server', 'local_http_port', 9811),
         'auth_token': get('Server', 'auth_token', '') or None,
         'interface': get('Server', 'interface', '') or None,
         'expected_pps': getint('Server', 'expected_pps', 50),

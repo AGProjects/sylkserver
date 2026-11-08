@@ -119,6 +119,30 @@ class ManagementInterfaceSetting(object):
         return ManagementInterfaceAddress(value)
 
 
+class EventsListenAddress(tuple):
+    """host:port, or a port alone (on 127.0.0.1); empty, none or off disables."""
+    default_host = '127.0.0.1'
+    default_port = 9809
+
+    def __new__(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, tuple):
+            host, port = value
+        else:
+            value = value.strip()
+            if value.lower() in ('', 'none', 'off', 'no', 'false'):
+                return None
+            host, sep, port = value.rpartition(':')
+            if not sep:
+                host, port = (cls.default_host, value) if value.isdigit() else (value, cls.default_port)
+            host = host.strip('[]') or cls.default_host
+        port = int(port)
+        if not 0 < port < 65536:
+            raise ValueError('invalid port: %d' % port)
+        return tuple.__new__(cls, (host, port))
+
+
 class AuthType(str):
     allowed_values = ('SIP', 'IMAP')
 
@@ -300,7 +324,7 @@ class GeneralConfig(ConfigSection):
     filetransfer_proxy_verify_tls = False
     # The sylk-qos-server of this node (its localhost listener). When set, the
     # QoS summary of an answered call is added to its call detail record.
-    qos_server_url = ConfigSetting(type=str, value=None)     # e.g. http://127.0.0.1:9809
+    qos_server_url = ConfigSetting(type=str, value=None)     # e.g. http://127.0.0.1:9811
     qos_server_token = ConfigSetting(type=str, value=None)   # its auth_token, when it has one
     # SIP signalling backend for the accounts of WebRTC clients: 'janus' (the
     # Janus SIP plugin) or 'sipsimple' (SylkServer's own SIP stack, with Janus
@@ -328,6 +352,11 @@ class JanusConfig(ConfigSection):
     # Constrained Baseline level 3.1 is what every client offers.
     h264_profile = ConfigSetting(type=H264Profile, value=H264Profile('42e01f'))
     decline_code = 486
+    # Loopback HTTP listener for the Janus sample event handler (sampleevh):
+    # the media statistics of the calls in progress are kept in memory (see
+    # janus_events.py). The port the sample event handler posts to by default,
+    # where sylk-qos-server listened before; none disables it.
+    events_listen = ConfigSetting(type=EventsListenAddress, value=EventsListenAddress('127.0.0.1:9809'))
 
 
 rename_settings(GeneralConfig, {'log_webrtc_client_api': 'trace_client'})

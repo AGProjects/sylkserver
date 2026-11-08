@@ -9,16 +9,16 @@
 #     this file as /etc/janus/janus.eventhandler.sampleevh.jcfg.
 # Then set [Janus] mode = events in /etc/sylkserver/qos-server.ini.
 #
-# Janus POSTs batches of events to `backend`; sylk-qos-server consumes them on
-# /janus-events and starts/stops captures on call start/end.
+# Janus POSTs batches of events to `backend`: SylkServer (webrtcgateway.ini
+# [Janus] events_listen, default 127.0.0.1:9809) keeps the media statistics of
+# the calls in progress and passes the events on to sylk-qos-server (its
+# local_http_port, default 9811), which starts/stops captures on call start/end.
 
 general: {
 	enabled = true
 
-	# Where to POST events — the sylk-qos-server /janus-events endpoint.
-	# Janus is co-located, so use the PLAIN-HTTP loopback listener
-	# (default 127.0.0.1:9809). The public dashboard/API may be HTTPS, but
-	# internal Janus->qos-server comms stay on localhost HTTP.
+	# Where to POST events — SylkServer's /janus-events endpoint, the
+	# PLAIN-HTTP loopback listener (default 127.0.0.1:9809).
 	backend = "http://127.0.0.1:9809/janus-events"
 
 	# Batch a few events per POST to cut overhead (optional).
