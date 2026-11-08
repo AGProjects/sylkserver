@@ -357,6 +357,9 @@ class JanusConfig(ConfigSection):
     # janus_events.py). The port the sample event handler posts to by default,
     # where sylk-qos-server listened before; none disables it.
     events_listen = ConfigSetting(type=EventsListenAddress, value=EventsListenAddress('127.0.0.1:9809'))
+    # Pass the events on to [General] qos_server_url (its /janus-events), which
+    # starts and stops its captures from them.
+    forward_events = True
 
 
 rename_settings(GeneralConfig, {'log_webrtc_client_api': 'trace_client'})

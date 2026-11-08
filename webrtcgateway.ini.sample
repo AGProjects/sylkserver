@@ -150,8 +150,9 @@
 ; filetransfer_proxy_verify_tls = False
 
 ; The sylk-qos-server of this node, on its localhost listener, and its
-; auth_token if it has one. When set, the QoS summary of each answered call
-; is added to the call's record (call_records tables)
+; auth_token if it has one. When set, the Janus events are passed on to it
+; ([Janus] forward_events) and the QoS summary of each answered call is
+; added to the call's record (call_records tables)
 ; qos_server_url = http://127.0.0.1:9811
 ; qos_server_token =
 
@@ -220,6 +221,11 @@ api_secret = 0745f2f74f34451c89343afcdcae5809
 ; sylk-qos-server, which used to take this port, listens on 9811 (its
 ; local_http_port). Set to none to disable.
 ; events_listen = 127.0.0.1:9809
+
+; Whether to pass the Janus events on to the sylk-qos-server of this node
+; ([General] qos_server_url, its /janus-events endpoint), as received. Only
+; when qos_server_url is set. Default True.
+; forward_events = True
 
 
 [Cassandra]
