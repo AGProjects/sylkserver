@@ -6,6 +6,7 @@ import urllib.parse
 import re
 import os
 import random
+import secrets
 import time
 import uuid
 from collections import deque
@@ -46,6 +47,7 @@ from zope.interface import implementer
 from sylk.accounts import DefaultAccount
 from sylk.configuration import SIPConfig, ThorNodeConfig
 from sylk.session import Session
+from sylk.web import server as web_server
 
 from . import call_links
 from .call_policy import CallPolicies, is_anonymous
@@ -2720,6 +2722,36 @@ class ConnectionHandler(object):
     def _client_ip(self):
         return self._client_addr()[0]
 
+    def _send_api_token(self, account_info):
+        """Give the client the account's API token, as an application/sylk-api-token message
+        (what SIP clients get for asking), once its registration proved it the account's. It
+        authorises its file uploads on any node, those that land on another node than its
+        WebSocket. One token per account, kept as issued (sip_handlers._handle_generate_token);
+        each registration refreshes its expiry. Not journalled."""
+        storage = MessageStorage()
+        account = account_info.id
+
+        def send(token):
+            if not token:
+                token = secrets.token_urlsafe()
+                self.log.messaging.info('generating new API token for {}'.format(account))
+            storage.add_account_token(account=account, token=token)
+            content = json.dumps({'token': token,
+                                  'url': f'{web_server.url}/webrtcgateway/messages/history/{account}',
+                                  'storage_url': f'{web_server.url}/webrtcgateway/storage/{account}'})
+            self.send(sylkrtc.AccountMessageEvent(account=account,
+                                                  sender=sylkrtc.SIPIdentity(uri=account, display_name=''),
+                                                  content=content,
+                                                  content_type='application/sylk-api-token',
+                                                  timestamp=str(ISOTimestamp.now()),
+                                                  disposition_notification=[],
+                                                  message_id=str(uuid.uuid4())))
+
+        def failed(failure):
+            self.log.messaging.warning('API token of {} not sent: {}'.format(account, failure.getErrorMessage()))
+
+        defer.maybeDeferred(storage.get_account_token, account).addCallbacks(send, failed)
+
     def _RH_session_create(self, request):
         if request.session in self.sip_sessions:
             raise APIError('Session ID {request.session} already in use'.format(request=request))
@@ -3771,6 +3803,9 @@ class ConnectionHandler(object):
                 self.log.connections.info('registered{}'.format(self._sip_backend_note(account_info)))
             storage = MessageStorage()
             storage.add_account(account=account_info.id)
+            if not getattr(account_info, 'api_token_sent', False):
+                account_info.api_token_sent = True     # once per connection, not at each re-registration
+                self._send_api_token(account_info)
             if 'pn_app' in account_info.contact_params:
                 token_storage = TokenStorage()
                 token_storage.add(account_info.id, account_info.contact_params, account_info.user_agent)

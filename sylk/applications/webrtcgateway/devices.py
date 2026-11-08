@@ -34,7 +34,7 @@ from . import account_storage
 from .configuration import AccountStorageConfig
 from .logger import log, connections_log
 
-__all__ = 'NAMESPACE', 'seen', 'device_key', 'forwarded_ip'
+__all__ = 'NAMESPACE', 'seen', 'device_key', 'forwarded_ip', 'connected_from'
 
 NAMESPACE = 'devices'
 CONTENT_TYPE = 'application/json'
@@ -95,6 +95,32 @@ def _update(account, key, device_id, device_name, user_agent, ip, via, now):
     meta, created = storage.put(account, NAMESPACE, key, body, CONTENT_TYPE,
                                 device_id=device_id, device_name=name or entry.get('device_name'))
     return meta, created and new, entry
+
+
+def connected_from(account, ip, window):
+    """The device of account last seen over a WebSocket from ip within window seconds, or None.
+    Blocking (account storage reads): call it in a thread.
+
+    The node a WebSocket client is connected to writes its last_seen at each successful
+    registration (every REGISTRATION_DURATION, at most every REFRESH_INTERVAL), so a
+    connected device was seen within about 20 minutes, whichever node it is on."""
+    if not AccountStorageConfig.enabled or not ip:
+        return None
+    storage = account_storage.AccountStorage()
+    try:
+        account = account_storage.normalize_account(account)
+        objects = storage.index(account, NAMESPACE)['objects']
+    except account_storage.AccountStorageError:
+        return None
+    oldest = int(time.time() * 1000) - window * 1000
+    for meta in objects:
+        try:
+            entry = json.loads(storage.get(account, NAMESPACE, meta['id'])[1].decode('utf-8'))
+        except (account_storage.AccountStorageError, KeyError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(entry, dict) and entry.get('last_via') == 'websocket' and entry.get('last_ip') == ip and (entry.get('last_seen') or 0) >= oldest:
+            return entry
+    return None
 
 
 def seen(account, device_id=None, device_name=None, user_agent=None, ip=None, via=None):

@@ -221,9 +221,31 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             # endpoint issues it over SIP, so let it present that instead.
             # The token proves the account; the WebSocket only ever did the
             # same job, and _accept_upload does not use the connection.
+            #
+            # With SIP Thor the WebSocket of the client may be on another node
+            # than this POST (DNS round robin): a device of the sender seen over
+            # a WebSocket from this address recently -- on any node, devices.py
+            # -- speaks for it as a WebSocket session here does. Asked when no
+            # API token is given, or a wrong one (two devices that asked for
+            # the first token at once: one of them holds a stale one).
+            def by_device(failure=None):
+                if failure is not None:
+                    failure.trap(ApiTokenAuthError)
+                device = threads.deferToThread(devices.connected_from, sender, ip, self.UPLOAD_DEVICE_WINDOW)
+
+                def checked(entry):
+                    if entry is None:
+                        file_transfers_log.warning(f'File upload from {sender} at {ip} refused: no WebSocket session here, no device of it seen over a WebSocket from {ip}, no valid API token')
+                        raise ApiTokenAuthError()
+                    file_transfers_log.info(f'File upload from {sender} authorised by its device {entry.get("device_name") or entry.get("device_id")} connected over a WebSocket from {ip}')
+                    return lookup_accounts()
+                return device.addCallback(checked)
+
+            if not request.requestHeaders.getRawHeaders('Authorization', default=None):
+                return by_device()
             token = defer.maybeDeferred(message_storage.get_account_token, sender)
             token.addCallback(lambda result: self._check_upload_token(request, sender, result))
-            token.addCallback(lookup_accounts)
+            token.addCallbacks(lookup_accounts, by_device)
             return token
         elif method in ('GET', 'HEAD'):
             folder = safe_join(GeneralConfig.file_transfer_dir.normalized, sender[:1], sender, receiver, transfer_id)
@@ -484,6 +506,10 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             pass
         TrackedUploadHTTPChannel.active_uploads.pop(transfer_id, None)
         return True
+
+    # How recently a device of the sender must have been seen over a WebSocket,
+    # from the address of an upload, to authorise it (see filetransfer)
+    UPLOAD_DEVICE_WINDOW = 1800
 
     def _check_upload_token(self, request, account, token=None):
         """Authorise an upload by the account's API token.
