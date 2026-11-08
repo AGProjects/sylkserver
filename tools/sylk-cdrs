@@ -16,6 +16,9 @@ the legs of a call together, newest call first.
                                     (--interval), reconnecting when the connection breaks;
                                     keys toggle the legs shown: i incoming, o outgoing,
                                     w webrtc, c conference, e echo, p playback, a all, q quit
+                                    With the admin API, a WebRTC leg of the node asked shows
+                                    its bandwidth and packet loss as Janus last reported them
+                                    (docs/CALL-RECORDS.md, Live media statistics)
   sylk-cdrs sylk.link [...]         any of the above, asking the SylkServer of a domain;
                                     later without it: the domain last used
 
@@ -144,6 +147,38 @@ def reason(row):
 
 
 LOSS_SHOWN = 0.3     # % of packets lost from which the listing shows it
+LIVE_STALE = 12      # seconds after which a live sample is marked old (Janus stats_period is 5 by default)
+
+
+def live_media(row):
+    """{medium: 'in 32 out 33 kb/s, 4.0% lost (2.0% all)'} from the live statistics of a leg in
+    progress (the admin API's 'live', none from Cassandra). The simulcast layers of a medium
+    ('video/0', 'video/1') are summed up, their loss the worst."""
+    live = getattr(row, 'live', None) or {}
+    merged = {}
+    for name, stats in live.items():
+        if not isinstance(stats, dict):
+            continue
+        medium = stats.get('media') or name.split('/')[0]
+        total = merged.setdefault(medium, {})
+        for key in ('kbps_in', 'kbps_out'):
+            if stats.get(key) is not None:
+                total[key] = total.get(key, 0) + stats[key]
+        for key in ('loss_pct_now', 'loss_pct_total', 'age'):
+            if stats.get(key) is not None:
+                total[key] = max(total.get(key, 0), stats[key])
+    texts = {}
+    for medium, stats in merged.items():
+        parts = []
+        if 'kbps_in' in stats or 'kbps_out' in stats:
+            parts.append('in {} out {} kb/s'.format(*('{:.0f}'.format(stats[key]) if key in stats else '?' for key in ('kbps_in', 'kbps_out'))))
+        now, total = stats.get('loss_pct_now'), stats.get('loss_pct_total')
+        if (now or 0) > LOSS_SHOWN or (total or 0) > LOSS_SHOWN:
+            parts.append('{} lost ({} all)'.format(f'{now:.1f}%' if now is not None else '?', f'{total:.1f}%' if total is not None else '?'))
+        if stats.get('age', 0) > LIVE_STALE:
+            parts.append('{:.0f}s old'.format(stats['age']))
+        texts[medium] = ', '.join(parts)
+    return texts
 
 
 def client_name(user_agent, width=36):
@@ -163,9 +198,12 @@ def media_sides(row):
     local_rtp = dict(getattr(row, 'local_rtp', None) or {})     # tables not altered yet have no such columns
     encryption = dict(getattr(row, 'encryption', None) or {})
     loss = dict(getattr(row, 'loss_pct', None) or {})
-    media = sorted(set(row.media or []) | set(remote_rtp) | set(local_rtp))
+    live = live_media(row) if row.ended_at is None else {}
+    media = sorted(set(row.media or []) | set(remote_rtp) | set(local_rtp) | set(live))
 
     def lost(medium):
+        if medium in live:
+            return live[medium]     # what Janus reports now, rather than what was last written
         # below LOSS_SHOWN it is noise: left out of the listing (the single-call view shows any)
         return f'{loss[medium]:.1f}% lost' if loss.get(medium, 0) > LOSS_SHOWN else ''
     if row.app == 'webrtc':
@@ -442,6 +480,7 @@ def show_call(source, call_id, options):
             ('media', '+'.join(sorted(row.media or []))),
             ('encryption', ', '.join(f'{media} {kind}' for media, kind in sorted((getattr(row, 'encryption', None) or {}).items()))),
             ('packet loss', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
+            ('live', '; '.join(f'{media} {text}' for media, text in sorted(live_media(row).items()) if text) if row.ended_at is None else ''),
             ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items()))),
             ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items()))),
             ('client', ' '.join(part for part in (row.client_ip, f'({row.user_agent})' if row.user_agent else None) if part)),
