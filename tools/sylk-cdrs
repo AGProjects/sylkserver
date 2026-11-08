@@ -15,7 +15,8 @@ the legs of a call together, newest call first.
   sylk-cdrs --live                  the calls in progress, redrawn every few seconds
                                     (--interval), reconnecting when the connection breaks;
                                     keys toggle the legs shown: i incoming, o outgoing,
-                                    w webrtc, c conference, e echo, p playback, a all, q quit;
+                                    w webrtc, c conference, e echo, p playback, b bridges
+                                    (hidden at first), a all, q quit;
                                     t cycles the time zone: the server's, UTC, this machine's
                                     With the admin API, a WebRTC leg shows its bandwidth and
                                     packet loss as its node's Janus last reported them
@@ -237,7 +238,8 @@ def client_name(user_agent, width=36):
 def media_sides(row):
     """[(medium, its encryption, the account side's endpoint, the other side's, its loss)], one per medium.
     A SIP session leg (echo, playback, conference): the caller's RTP, this server's.
-    A webrtc leg: the client's address (the server is always in the media path), Janus's RTP."""
+    A webrtc leg: the client's address (the server is always in the media path), the far end's RTP on the
+    SIP side when known (sip_remote_rtp, often a media relay), else Janus's."""
     remote_rtp = dict(row.remote_rtp or {})
     local_rtp = dict(getattr(row, 'local_rtp', None) or {})     # tables not altered yet have no such columns
     encryption = dict(getattr(row, 'encryption', None) or {})
@@ -253,7 +255,8 @@ def media_sides(row):
         # below LOSS_SHOWN it is noise: left out of the listing (the single-call view shows any)
         return f'{loss[medium]:.1f}% lost' if loss.get(medium, 0) > LOSS_SHOWN else ''
     if row.app == 'webrtc':
-        return [(medium, encryption.get(medium, ''), row.client_ip or '', remote_rtp.get(medium, ''), lost(medium)) for medium in media]
+        far = dict(getattr(row, 'sip_remote_rtp', None) or {})
+        return [(medium, encryption.get(medium, ''), row.client_ip or '', far.get(medium) or remote_rtp.get(medium, ''), lost(medium)) for medium in media]
     return [(medium, encryption.get(medium, ''), remote_rtp.get(medium, ''), local_rtp.get(medium, ''), lost(medium)) for medium in media]
 
 
@@ -335,7 +338,7 @@ def as_dict(row):
 CSV_COLUMNS = ['call_id', 'started_at', 'answered_at', 'ended_at', 'duration', 'app', 'kind', 'direction', 'account',
                'remote', 'remote_display', 'node', 'status', 'reason', 'media', 'encryption', 'loss_pct', 'remote_rtp', 'local_rtp', 'client_ip', 'user_agent',
                'sip_backend', 'call_link', 'room', 'relayed_by', 'quality', 'quality_r', 'quality_mos', 'loss_out_pct', 'rtt_ms', 'jitter_ms',
-               'kbps_in', 'kbps_out', 'leg']
+               'kbps_in', 'kbps_out', 'remote_user_agent', 'sip_local_rtp', 'sip_remote_rtp', 'leg']
 
 
 def export(rows, path):
@@ -490,8 +493,13 @@ class AdminSource(object):
 def list_legs(source, options, rows=None):
     """The legs the options select (rows: already fetched ones, as --live passes them)."""
     what, active = selection(options)
+    hidden_bridges = 0
     if rows is None:
         rows = source.legs(options, active)
+        # the audio bridges of video rooms: legs of the rooms themselves, shown with --bridges
+        if not options.bridges:
+            hidden_bridges = sum(1 for row in rows if row.kind == 'bridge')
+            rows = [row for row in rows if row.kind != 'bridge']
     options.active = active
     rows = sorted(rows, key=lambda row: row.started_at, reverse=True)[:options.limit]
     if options.export:
@@ -509,6 +517,7 @@ def list_legs(source, options, rows=None):
     print(clock())
     print(f'{len(calls)} call(s), {len(rows)} leg(s): {what}' + (' (in progress only)' if options.active and what != 'in progress' else '') +
           (f' (app {options.app} only)' if options.app else '') +
+          (f' ({hidden_bridges} audio bridge leg(s) hidden, --bridges)' if hidden_bridges else '') +
           (f' -- limited to {options.limit} legs, use --limit' if len(rows) >= options.limit else '') + '\n')
     if not legs:
         return
@@ -569,6 +578,9 @@ def show_call(source, call_id, options):
             ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items()))),
             ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items()))),
             ('client', ' '.join(part for part in (row.client_ip, f'({row.user_agent})' if row.user_agent else None) if part)),
+            ('remote UA', getattr(row, 'remote_user_agent', None)),
+            ('SIP RTP', ', '.join('{} {} <-> {}'.format(media, dict(getattr(row, 'sip_local_rtp', None) or {}).get(media, '?'), dict(getattr(row, 'sip_remote_rtp', None) or {}).get(media, '?'))
+                                  for media in sorted(set(getattr(row, 'sip_local_rtp', None) or {}) | set(getattr(row, 'sip_remote_rtp', None) or {})))),
             ('SIP backend', row.sip_backend),
             ('call link', row.call_link),
             ('room', row.room),
@@ -601,22 +613,29 @@ LIVE_RETRY_MAX = 30     # the longest wait before reconnecting after a failure
 # --live keys: each toggles the legs of a direction or an application in and out
 LIVE_DIRECTIONS = (('i', 'incoming'), ('o', 'outgoing'))
 LIVE_APPS = (('w', 'webrtc'), ('c', 'conference'), ('e', 'echo'), ('p', 'playback'))
+LIVE_KINDS = (('b', 'bridge'),)     # leg kinds hidden at first: the audio bridges of video rooms
 
 
 class LiveFilter(object):
-    def __init__(self, app=None):
+    def __init__(self, app=None, bridges=False):
         self.directions = {name for key, name in LIVE_DIRECTIONS}
         self.apps = {app} if app else {name for key, name in LIVE_APPS}
+        self.kinds = {name for key, name in LIVE_KINDS} if bridges else set()
+
+    @property
+    def groups(self):
+        return (LIVE_DIRECTIONS, self.directions), (LIVE_APPS, self.apps), (LIVE_KINDS, self.kinds)
 
     def key(self, key):
         """Toggle what key names; True when the filter changed."""
-        for keys, chosen in ((LIVE_DIRECTIONS, self.directions), (LIVE_APPS, self.apps)):
+        for keys, chosen in self.groups:
             for letter, name in keys:
                 if key == letter:
                     chosen.symmetric_difference_update({name})
                     return True
         if key == 'a':
-            self.__init__()
+            for keys, chosen in self.groups:
+                chosen.update(name for letter, name in keys)
             return True
         return False
 
@@ -624,11 +643,12 @@ class LiveFilter(object):
         # a leg without a direction or with an application not listed is shown with its peers on
         direction_ok = row.direction not in dict(LIVE_DIRECTIONS).values() or row.direction in self.directions
         app_ok = (row.app or '') not in dict(LIVE_APPS).values() or row.app in self.apps
-        return direction_ok and app_ok
+        kind_ok = row.kind not in dict(LIVE_KINDS).values() or row.kind in self.kinds
+        return direction_ok and app_ok and kind_ok
 
     def line(self):
         """Two lines: what is shown and what is hidden, each with its key."""
-        items = [(letter, name, name in chosen) for keys, chosen in ((LIVE_DIRECTIONS, self.directions), (LIVE_APPS, self.apps)) for letter, name in keys]
+        items = [(letter, name, name in chosen) for keys, chosen in self.groups for letter, name in keys]
         visible = '  '.join(f'[{letter}] {name}' for letter, name, on in items if on) or '(nothing)'
         hidden = '  '.join(f'[{letter}] {name}' for letter, name, on in items if not on) or '(none)'
         return f'Visible: {visible}\nHidden:  {hidden}\n(press a key to toggle it, a shows all, t cycles the time zone, q quits)'
@@ -669,7 +689,7 @@ def live(source, options):
     server or Cassandra cannot be reached, retried with a growing delay. Keys toggle
     the directions and applications shown (LIVE_DIRECTIONS, LIVE_APPS)."""
     options.active, options.all = True, False
-    live_filter = LiveFilter(options.app)
+    live_filter = LiveFilter(options.app, options.bridges)
     options.app = None      # fetch every application: the filter is applied here, so a key needs no new query
     tty = sys.stdout.isatty()
     rows, status, delay = [], '', 0
@@ -726,9 +746,10 @@ if __name__ == '__main__':
     parser.add_argument('--month', metavar='YYYY-MM', help='the calls of a month, or with --account its month')
     parser.add_argument('--all', action='store_true', help="calls past and present (default: only those in progress)")
     parser.add_argument('--active', action='store_true', help='with --day, --month or --account: only calls still in progress')
-    parser.add_argument('--live', action='store_true', help='keep showing the calls in progress, refreshed, reconnecting when the connection breaks; keys toggle i(ncoming) o(utgoing) w(ebrtc) c(onference) e(cho) p(layback), a all, t cycles the time zone, q quit')
+    parser.add_argument('--live', action='store_true', help='keep showing the calls in progress, refreshed, reconnecting when the connection breaks; keys toggle i(ncoming) o(utgoing) w(ebrtc) c(onference) e(cho) p(layback) b(ridges), a all, t cycles the time zone, q quit')
     parser.add_argument('--interval', type=int, default=LIVE_INTERVAL, metavar='SECONDS', help=f'with --live: seconds between refreshes (default {LIVE_INTERVAL})')
     parser.add_argument('--app', choices=('webrtc', 'echo', 'playback', 'conference'), help='only the legs of this application')
+    parser.add_argument('--bridges', action='store_true', help='also the legs of the audio bridges of video rooms (hidden by default; b in --live)')
     parser.add_argument('--qos', action='store_true', help="with a Call-ID: each leg's whole QoS summary and quality report")
     parser.add_argument('--limit', type=int, default=None, help='legs to show at most, the newest (default 10, with --live 1000)')
     zone_group = parser.add_mutually_exclusive_group()

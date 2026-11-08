@@ -126,6 +126,23 @@ def _m_lines(sdp):
     return ', '.join(lines) or 'none'
 
 
+def _rtp_endpoints(sdp):
+    """{media: 'ip:port'}: the audio and video lines in use of an SDP (the first of each type)."""
+    endpoints = {}
+    if sdp is None:
+        return endpoints
+    connection = getattr(sdp, 'connection', None)
+    session_address = _text(connection.address) if connection is not None else None
+    for media in getattr(sdp, 'media', None) or []:
+        kind = _text(media.media)
+        if kind not in ('audio', 'video') or not media.port or kind in endpoints:
+            continue
+        connection = getattr(media, 'connection', None)
+        address = _text(connection.address) if connection is not None else session_address
+        endpoints[kind] = '{}:{}'.format(address or '?', media.port)
+    return endpoints
+
+
 def _aor(uri):
     """user@host of a SIP URI (the form the sylkrtc protocol uses)"""
     return '{}@{}'.format(_text(uri.user), _text(uri.host)) if uri.user else _text(uri.host)
@@ -745,7 +762,25 @@ class SIPSimpleCall(SIPCallBackend):
         # called by Session for every stream once a re-INVITE completed
         self._remote_sdp(stream, remote_sdp, started=False)
 
+    def _record_sip_side(self, remote_sdp=None):
+        """What the call record shows of the SIP side: the far end's user agent and
+        RTP endpoints (as its SDP has them: often a media relay's), ours (NoSIP's)."""
+        session_info = self.session_info
+        if session_info is None:
+            return
+        try:
+            if remote_sdp is not None:
+                session_info.sip_remote_rtp = _rtp_endpoints(remote_sdp)
+            if self.local_sdp is not None:
+                session_info.sip_local_rtp = _rtp_endpoints(self.local_sdp)
+            user_agent = getattr(self.session, 'remote_user_agent', None) if self.session is not None else None
+            if user_agent:
+                session_info.remote_user_agent = _text(user_agent)
+        except Exception as e:
+            self.log.warning('sipsimple: cannot record the SIP side of the call: {}'.format(e))
+
     def _remote_sdp(self, stream, remote_sdp, started):
+        self._record_sip_side(remote_sdp)
         if not self._awaiting_answer:
             if started:
                 NotificationCenter().post_notification('MediaStreamDidStart', sender=stream)
@@ -1188,6 +1223,7 @@ class SIPSimpleCall(SIPCallBackend):
         if self._ended:
             return
         self.session_info.call_id = self.session.call_id
+        self._record_sip_side()     # the user agent of the 200 OK
         self.handler.sip_session_accepted(self.session_info, sdp=self._answer_jsep, call_id=self.session_info.call_id)
         self._answer_jsep = None
 

@@ -158,6 +158,9 @@ class _CallRecordColumns(Model):
     relayed_by       = columns.Text(required=False)            # the node relaying the client's video room requests
     sip_backend      = columns.Text(required=False)
     call_link        = columns.Text(required=False)
+    remote_user_agent = columns.Text(required=False)           # the far end's User-Agent / Server, on the SIP side of a webrtc leg
+    sip_local_rtp    = columns.Map(columns.Text, columns.Text, required=False)  # media -> our RTP ip:port on the SIP side of a webrtc leg
+    sip_remote_rtp   = columns.Map(columns.Text, columns.Text, required=False)  # media -> the far end's RTP ip:port, as its SDP has it (often a media relay)
     # from the sylk-qos-server of the node, when it captured the leg
     qos_evaluation   = columns.Text(required=False)            # ok / ...
     qos_media_ok     = columns.Boolean(required=False)

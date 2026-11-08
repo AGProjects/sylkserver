@@ -1959,7 +1959,7 @@ function callsMedia(leg) {
     const lost = m in live ? live[m]                        // what Janus reports now
       : callsAverages(leg, m) || (loss[m] != null && loss[m] > CALLS_LOSS_SHOWN ? `${Number(loss[m]).toFixed(1)}% lost` : '');
     return leg.app === 'webrtc'
-      ? [m, enc[m] || '', leg.client_ip || '', remote[m] || '', lost]     // the client; Janus's RTP
+      ? [m, enc[m] || '', leg.client_ip || '', (leg.sip_remote_rtp || {})[m] || remote[m] || '', lost]     // the client; the far end's RTP (SIP side), else Janus's
       : [m, enc[m] || '', remote[m] || '', local[m] || '', lost];         // the caller's RTP; this server's
   });
 }
@@ -2137,6 +2137,9 @@ async function callsOpen(encId) {
           ${field(sideB === 'server RTP' ? 'server RTP' : 'caller RTP', pairs(leg.remote_rtp))}
           ${leg.app !== 'webrtc' ? field('server RTP', pairs(leg.local_rtp)) : ''}
           ${field('client', esc([leg.client_ip, leg.user_agent ? '(' + leg.user_agent + ')' : ''].filter(Boolean).join(' ')))}
+          ${field('remote UA', esc(leg.remote_user_agent))}
+          ${field('SIP RTP', Array.from(new Set([...Object.keys(leg.sip_local_rtp || {}), ...Object.keys(leg.sip_remote_rtp || {})])).sort().map(m =>
+                `${esc(m)} ${esc((leg.sip_local_rtp || {})[m] || '?')} ↔ ${esc((leg.sip_remote_rtp || {})[m] || '?')}`).join(', '))}
           ${field('SIP backend', esc(leg.sip_backend))}
           ${field('call link', esc(leg.call_link))}
           ${field('room', esc(leg.room))}
