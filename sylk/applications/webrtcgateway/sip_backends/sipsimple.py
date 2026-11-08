@@ -143,6 +143,29 @@ def _rtp_endpoints(sdp):
     return endpoints
 
 
+def _cancel_reason(headers):
+    """The text of the Reason header of a CANCEL ('Call completed elsewhere'), with its
+    cause: (cause, text), (None, None) without one. RFC 3326: SIP ;cause=200 ;text="..." """
+    import re
+    reason = (headers or {}).get('Reason') if hasattr(headers, 'get') else None
+    if isinstance(reason, (list, tuple)):
+        reason = reason[0] if reason else None
+    if reason is None:
+        return None, None
+    cause, text = getattr(reason, 'cause', None), getattr(reason, 'text', None)
+    if cause is None and text is None:
+        body = _text(getattr(reason, 'body', None) or reason)
+        match = re.search(r'cause\s*=\s*(\d+)', body)
+        cause = match.group(1) if match else None
+        match = re.search(r'text\s*=\s*"([^"]*)"', body)
+        text = match.group(1) if match else None
+    try:
+        cause = int(cause) if cause is not None else None
+    except (TypeError, ValueError):
+        cause = None
+    return cause, (_text(text) if text else None)
+
+
 def _aor(uri):
     """user@host of a SIP URI (the form the sylkrtc protocol uses)"""
     return '{}@{}'.format(_text(uri.user), _text(uri.host)) if uri.user else _text(uri.host)
@@ -1237,11 +1260,33 @@ class SIPSimpleCall(SIPCallBackend):
             code, reason = data.code, '{} {}'.format(data.code, _text(data.reason))
         else:
             code, reason = (487, '487 Session Cancelled') if data.originator == 'local' else (500, _text(data.failure_reason) or 'Session failed')
+        if data.code == 487 and data.originator == 'remote':
+            # a fork cancelled: answered by another device (Reason cause=200), or the caller gave up
+            cause, text = _cancel_reason(getattr(data, 'headers', None))
+            if cause == 200 or (text and 'elsewhere' in text.lower()):
+                reason = '487 Answered elsewhere'
+            elif text:
+                reason = '487 Cancelled: {}'.format(text)
+            else:
+                reason = '487 Cancelled by the caller'
         self.handler.post_backend_event(self._terminated, reason, code)
 
     def _NH_SIPSessionDidEnd(self, notification):
         NotificationCenter().discard_observer(self, sender=notification.sender)
-        reason = 'Session ended by the {} party'.format('local' if notification.data.originator == 'local' else 'remote')
+        # who hung up: 'local' is this side -- the WebRTC client (or SylkServer for it), 'remote' the far end
+        session_info = self.session_info
+        try:
+            client = session_info.account.id
+        except AttributeError:
+            client = None
+        try:
+            far_end = _aor(self.session.remote_identity.uri)
+        except AttributeError:
+            far_end = None
+        if notification.data.originator == 'local':
+            reason = 'Hung up by {}'.format(client) if client else 'Hung up by the WebRTC client'
+        else:
+            reason = 'Hung up by {}'.format(far_end) if far_end else 'Hung up by the far end'
         self.handler.post_backend_event(self._terminated, reason, 200)
 
     def _terminated(self, reason, code):

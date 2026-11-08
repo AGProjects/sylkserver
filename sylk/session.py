@@ -892,7 +892,9 @@ class Session(object):
                 stream.end()
             self.state = 'terminated'
             if e.data.prev_state in ('incoming', 'early'):
-                notification_center.post_notification('SIPSessionDidFail', self, NotificationData(originator='remote', code=487, reason='Session Cancelled', failure_reason=e.data.disconnect_reason, redirect_identities=None))
+                # the headers of the CANCEL: its Reason tells a call answered elsewhere (cause=200) from one the caller gave up
+                notification_center.post_notification('SIPSessionDidFail', self, NotificationData(originator='remote', code=487, reason='Session Cancelled', failure_reason=e.data.disconnect_reason, redirect_identities=None,
+                                                                                                   headers=getattr(e.data, 'headers', None)))
             elif e.data.prev_state == 'connecting' and e.data.disconnect_reason == 'missing ACK':
                 notification_center.post_notification('SIPSessionDidFail', self, NotificationData(originator='local', code=200, reason=sip_status_messages[200], failure_reason=e.data.disconnect_reason, redirect_identities=None))
             else:

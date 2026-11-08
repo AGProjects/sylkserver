@@ -1952,6 +1952,8 @@ function callsQuality(leg) {
 
 // one entry per medium: [medium, encryption, account side, other side, loss or live/average statistics]
 function callsMedia(leg) {
+  if (!leg.answered_at && leg.ended_at)       // never connected: its media were only offered
+    return (leg.media || []).slice().sort().map(m => [m, '', '', '', '']);
   const remote = leg.remote_rtp || {}, local = leg.local_rtp || {}, enc = leg.encryption || {}, loss = leg.loss_pct || {};
   const live = leg.ended_at ? {} : callsLive(leg);
   const media = Array.from(new Set([...(leg.media || []), ...Object.keys(remote), ...Object.keys(local), ...Object.keys(live)])).sort();
@@ -2118,6 +2120,10 @@ async function callsOpen(encId) {
   const field = (name, value) => value ? `<tr><td style="color:#64748b;white-space:nowrap;padding:3px 12px 3px 0">${esc(name)}</td><td class="mono" style="font-size:12px;padding:3px 0">${value}</td></tr>` : '';
   const pairs = obj => Object.keys(obj || {}).sort().map(k => `${esc(k)} ${esc(obj[k])}`).join(', ');
   const legs = j.legs.map(leg => {
+    const connected = !(!leg.answered_at && leg.ended_at);    // false: never connected, its media only offered
+    const result = !leg.ended_at ? 'in progress' : leg.answered_at
+      ? 'answered' + (callsReason(leg) !== 'answered' ? ', ' + callsReason(leg).charAt(0).toLowerCase() + callsReason(leg).slice(1) : '')
+      : [leg.status, callsReason(leg)].filter(v => v != null && v !== '').join(' ');
     const sideA = leg.app === 'webrtc' ? 'client' : 'caller RTP', sideB = leg.app === 'webrtc' ? 'server RTP' : 'caller RTP';
     const loss = Object.keys(leg.loss_pct || {}).sort().map(k => `${esc(k)} ${Number(leg.loss_pct[k]).toFixed(1)}%`).join(', ');
     return `
@@ -2130,15 +2136,15 @@ async function callsOpen(encId) {
           ${field('answered', esc(callsTime(leg.answered_at)))}
           ${field('ended', esc(callsTime(leg.ended_at)))}
           ${field('duration', esc(callsDuration(leg)))}
-          ${field('result', esc([leg.status, callsReason(leg)].filter(v => v != null && v !== '').join(' ')))}
-          ${field('media', esc((leg.media || []).join('+')))}
-          ${field('encryption', pairs(leg.encryption))}
-          ${field('packet loss', loss)}
-          ${field(sideB === 'server RTP' ? 'server RTP' : 'caller RTP', pairs(leg.remote_rtp))}
-          ${leg.app !== 'webrtc' ? field('server RTP', pairs(leg.local_rtp)) : ''}
+          ${field('result', esc(result))}
+          ${field(connected ? 'media' : 'media offered', esc((leg.media || []).join('+')))}
+          ${connected ? field('encryption', pairs(leg.encryption)) : ''}
+          ${field('loss in', loss)}
+          ${connected ? field(sideB === 'server RTP' ? 'server RTP' : 'caller RTP', pairs(leg.remote_rtp)) : ''}
+          ${connected && leg.app !== 'webrtc' ? field('server RTP', pairs(leg.local_rtp)) : ''}
           ${field('client', esc([leg.client_ip, leg.user_agent ? '(' + leg.user_agent + ')' : ''].filter(Boolean).join(' ')))}
           ${field('remote UA', esc(leg.remote_user_agent))}
-          ${field('SIP RTP', Array.from(new Set([...Object.keys(leg.sip_local_rtp || {}), ...Object.keys(leg.sip_remote_rtp || {})])).sort().map(m =>
+          ${!connected ? '' : field('SIP RTP', Array.from(new Set([...Object.keys(leg.sip_local_rtp || {}), ...Object.keys(leg.sip_remote_rtp || {})])).sort().map(m =>
                 `${esc(m)} ${esc((leg.sip_local_rtp || {})[m] || '?')} ↔ ${esc((leg.sip_remote_rtp || {})[m] || '?')}`).join(', '))}
           ${field('SIP backend', esc(leg.sip_backend))}
           ${field('call link', esc(leg.call_link))}

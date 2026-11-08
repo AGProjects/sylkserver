@@ -171,12 +171,14 @@ def duration(row):
 
 
 def outcome(row):
+    """'answered, hung up by mi@sylk.link' / '487 Answered elsewhere' / 'in progress': the status
+    code once, before the reason without it."""
     if row.ended_at is None:
         return 'in progress'
+    text = reason(row)
     if row.answered_at is not None:
-        return 'answered'
-    text = ' '.join(str(part) for part in (row.status, row.reason) if part)
-    return text or 'not answered'
+        return 'answered' + (f', {text[0].lower()}{text[1:]}' if text and text != 'answered' else '')
+    return ' '.join(str(part) for part in (row.status, text) if part)
 
 
 def reason(row):
@@ -240,6 +242,9 @@ def media_sides(row):
     A SIP session leg (echo, playback, conference): the caller's RTP, this server's.
     A webrtc leg: the client's address (the server is always in the media path), the far end's RTP on the
     SIP side when known (sip_remote_rtp, often a media relay), else Janus's."""
+    if row.answered_at is None and row.ended_at is not None:
+        # never connected: its media were only offered, no encryption, endpoints or loss to show
+        return [(medium, '', '', '', '') for medium in sorted(row.media or [])]
     remote_rtp = dict(row.remote_rtp or {})
     local_rtp = dict(getattr(row, 'local_rtp', None) or {})     # tables not altered yet have no such columns
     encryption = dict(getattr(row, 'encryption', None) or {})
@@ -563,23 +568,23 @@ def show_call(source, call_id, options):
     print(f'Call {call_id}: {len(rows)} leg(s)')
     for row in rows:
         print(f'\n  {row.direction or row.kind} {row.kind} leg of {row.account or "?"} on node {row.node}, {row.app or "?"} application')
+        connected = not (row.answered_at is None and row.ended_at is not None)     # False: never connected, its media only offered
         fields = [
             ('remote', ' '.join(part for part in (row.remote_display, f'<{row.remote}>' if row.remote else None) if part)),
             ('started', when(row.started_at)),
             ('answered', when(row.answered_at)),
             ('ended', when(row.ended_at)),
             ('duration', duration(row)),
-            ('result', outcome(row) + (' ({})'.format(' '.join(str(part) for part in (row.status, row.reason) if part))
-                                       if row.answered_at and row.ended_at and (row.status or row.reason) else '')),
-            ('media', '+'.join(sorted(row.media or []))),
-            ('encryption', ', '.join(f'{media} {kind}' for media, kind in sorted((getattr(row, 'encryption', None) or {}).items()))),
-            ('packet loss', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
+            ('result', outcome(row)),
+            ('media' if connected else 'offered', '+'.join(sorted(row.media or []))),
+            ('encryption', ', '.join(f'{media} {kind}' for media, kind in sorted((getattr(row, 'encryption', None) or {}).items())) if connected else ''),
+            ('loss in', ', '.join(f'{media} {value:.1f}%' for media, value in sorted((getattr(row, 'loss_pct', None) or {}).items()))),
             ('live', '; '.join(f'{media} {text}' for media, text in sorted(live_media(row).items()) if text) if row.ended_at is None else ''),
-            ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items()))),
-            ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items()))),
+            ('server RTP' if row.app == 'webrtc' else 'caller RTP', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((row.remote_rtp or {}).items())) if connected else ''),
+            ('server RTP' if row.app != 'webrtc' else '', ', '.join(f'{media} {endpoint}' for media, endpoint in sorted((getattr(row, 'local_rtp', None) or {}).items())) if connected else ''),
             ('client', ' '.join(part for part in (row.client_ip, f'({row.user_agent})' if row.user_agent else None) if part)),
             ('remote UA', getattr(row, 'remote_user_agent', None)),
-            ('SIP RTP', ', '.join('{} {} <-> {}'.format(media, dict(getattr(row, 'sip_local_rtp', None) or {}).get(media, '?'), dict(getattr(row, 'sip_remote_rtp', None) or {}).get(media, '?'))
+            ('SIP RTP', '' if not connected else ', '.join('{} {} <-> {}'.format(media, dict(getattr(row, 'sip_local_rtp', None) or {}).get(media, '?'), dict(getattr(row, 'sip_remote_rtp', None) or {}).get(media, '?'))
                                   for media in sorted(set(getattr(row, 'sip_local_rtp', None) or {}) | set(getattr(row, 'sip_remote_rtp', None) or {})))),
             ('SIP backend', row.sip_backend),
             ('call link', row.call_link),
