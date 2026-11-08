@@ -9,6 +9,13 @@ loss of the calls in progress can be shown without writing them anywhere.
 A handle's statistics are dropped when Janus reports it detached or hung up,
 and when no sample came for STALE_AFTER seconds.
 
+Over the whole call every stream also keeps running totals (RTT, jitter,
+loss each way, bandwidth) and scores each sample with a simplified ITU-T
+G.107 E-model (r_factor), so that the call's quality can be told at its end
+(JanusEvents.report) without a packet capture. The totals of a dropped handle
+are kept FINISHED_KEEP seconds more, for the end of its call record, which
+can come after Janus reports the hangup.
+
 Janus has one backend for its sample event handler: when [General]
 qos_server_url is set (and [Janus] forward_events is on), every batch is
 passed on as received to the /janus-events endpoint of the node's
@@ -39,6 +46,7 @@ __all__ = 'JanusEvents',
 MAX_BODY = 4 * 1024 * 1024      # bytes in one POST; Janus batches events_per_post events
 STALE_AFTER = 300               # seconds without a sample after which a handle is dropped
 SWEEP_INTERVAL = 60
+FINISHED_KEEP = 300             # seconds the totals of a dropped handle are kept for its call record
 MAX_PENDING = 100               # batches being forwarded to the QoS server at a time
 FORWARD_TIMEOUT = 5             # seconds to connect to the QoS server
 
@@ -55,22 +63,140 @@ STAT_FIELDS = ('packets-received', 'packets-sent', 'bytes-received', 'bytes-sent
                'out-link-quality', 'out-media-link-quality', 'nacks-received', 'nacks-sent', 'retransmissions-received')
 
 
+# Call quality: a simplified ITU-T G.107 E-model (Cole & Rosenbluth, 2001), per sample
+#
+#   d   = rtt/2 + 2 * jitter + 10 ms              one-way delay: network, jitter buffer, codec
+#   Id  = d / 40 below 160 ms, else (d - 120) / 10
+#   Ie  = 95 * P / (P + BPL)                      P: % lost, the worse direction
+#   R   = 93.2 - Id - Ie                          0 .. 100
+#   MOS = 1 + 0.035 R + 7e-6 R (R - 60) (100 - R)
+#
+# The RTT is Janus <-> client only: the far end's network is not in it. An
+# audio sample in which no packet came in scores R = 0 (one-way audio, a
+# break). The call's R is the average over its samples; it is good from
+# R_GOOD, medium from R_MEDIUM, bad below, and one grade worse when R was
+# below R_POOR for POOR_SHARE of the samples or more (a break is not averaged away).
+BPL = 25.0          # packet loss robustness of Opus with loss concealment
+R_GOOD = 80.0       # MOS 4.0: users satisfied
+R_MEDIUM = 70.0     # MOS 3.6: some users dissatisfied
+R_POOR = 60.0       # MOS 3.1: many dissatisfied
+POOR_SHARE = 0.10
+GRADES = ('good', 'medium', 'bad')
+
+
+def r_factor(rtt=None, jitter=None, loss_pct=0.0):
+    delay = (rtt or 0) / 2.0 + 2.0 * (jitter or 0) + 10.0
+    delay_impairment = delay / 40.0 if delay < 160 else (delay - 120.0) / 10.0
+    loss = max(0.0, loss_pct or 0.0)
+    loss_impairment = 95.0 * loss / (loss + BPL)
+    return max(0.0, min(100.0, 93.2 - delay_impairment - loss_impairment))
+
+
+def mos(r):
+    return max(1.0, min(4.5, 1 + 0.035 * r + 7e-6 * r * (r - 60) * (100 - r)))
+
+
+def grade(r, poor_share=0.0):
+    index = 0 if r >= R_GOOD else 1 if r >= R_MEDIUM else 2
+    if poor_share >= POOR_SHARE:
+        index = min(2, index + 1)
+    return GRADES[index]
+
+
+class _Totals(object):
+    """Running totals of a stream over the call, a sample at a time."""
+
+    __slots__ = 'samples', 'rtt_n', 'rtt_sum', 'rtt_max', 'jitter_in_sum', 'jitter_in_max', 'jitter_out_sum', 'jitter_n', \
+                'kbps_in_sum', 'kbps_out_sum', 'kbps_n', 'loss_in_max', 'loss_out_max', 'r_sum', 'r_min', 'poor', 'silent'
+
+    def __init__(self):
+        for name in self.__slots__:
+            setattr(self, name, 0)
+        self.r_min = None
+
+    def add(self, sample, previous, audio):
+        def delta(name):
+            value, before = sample.get(name), (previous or {}).get(name, 0)
+            return max(0, value - before) if value is not None else None
+        received, lost = delta('packets-received'), delta('lost')
+        sent, lost_by_remote = delta('packets-sent'), delta('lost-by-remote')
+        loss_in = 100.0 * lost / (lost + received) if received is not None and lost is not None and lost + received > 0 else 0.0
+        loss_out = 100.0 * lost_by_remote / sent if sent and lost_by_remote is not None else 0.0
+        loss_out = min(100.0, loss_out)
+        rtt, jitter_in, jitter_out = sample.get('rtt'), sample.get('jitter-local'), sample.get('jitter-remote')
+        self.samples += 1
+        if rtt:
+            self.rtt_n += 1
+            self.rtt_sum += rtt
+            self.rtt_max = max(self.rtt_max, rtt)
+        if jitter_in is not None or jitter_out is not None:
+            self.jitter_n += 1
+            self.jitter_in_sum += jitter_in or 0
+            self.jitter_in_max = max(self.jitter_in_max, jitter_in or 0)
+            self.jitter_out_sum += jitter_out or 0
+        if sample.get('bytes-received-lastsec') is not None or sample.get('bytes-sent-lastsec') is not None:
+            self.kbps_n += 1
+            self.kbps_in_sum += (sample.get('bytes-received-lastsec') or 0) * 8 / 1000.0
+            self.kbps_out_sum += (sample.get('bytes-sent-lastsec') or 0) * 8 / 1000.0
+        self.loss_in_max = max(self.loss_in_max, loss_in)
+        self.loss_out_max = max(self.loss_out_max, loss_out)
+        if audio and received == 0:
+            self.silent += 1
+            r = 0.0
+        else:
+            r = r_factor(rtt, max(jitter_in or 0, jitter_out or 0), max(loss_in, loss_out))
+        self.r_sum += r
+        self.r_min = r if self.r_min is None else min(self.r_min, r)
+        if r < R_POOR:
+            self.poor += 1
+
+
 class _Stream(object):
     """The samples of one medium (one mid, one simulcast substream) of a handle."""
 
-    __slots__ = 'media', 'mid', 'substream', 'codec', 'sample', 'previous', 'received_at', 'previous_at'
+    __slots__ = 'media', 'mid', 'substream', 'codec', 'sample', 'previous', 'received_at', 'previous_at', 'first_at', 'totals'
 
     def __init__(self, media, mid, substream):
         self.media, self.mid, self.substream = media, mid, substream
         self.codec = None
         self.sample = self.previous = None
-        self.received_at = self.previous_at = None
+        self.received_at = self.previous_at = self.first_at = None
+        self.totals = _Totals()
 
     def add(self, event, now):
         self.previous, self.previous_at = self.sample, self.received_at
         self.sample = {name: event[name] for name in STAT_FIELDS if isinstance(event.get(name), (int, float))}
         self.received_at = now
+        if self.first_at is None:
+            self.first_at = now
         self.codec = event.get('codec') or self.codec
+        # the first sample counts from the start of the stream (counters at 0)
+        self.totals.add(self.sample, self.previous, self.media == 'audio')
+
+    def report(self):
+        """The stream over the whole call: averages, worst samples, totals, its R."""
+        totals, sample = self.totals, self.sample or {}
+        if not totals.samples:
+            return {}
+
+        def average(total, count):
+            return round(total / count, 1) if count else None
+        received, lost = sample.get('packets-received'), sample.get('lost')
+        sent, lost_by_remote = sample.get('packets-sent'), sample.get('lost-by-remote')
+        r = totals.r_sum / totals.samples
+        result = dict(media=self.media, mid=self.mid, substream=self.substream, codec=self.codec, samples=totals.samples,
+                      seconds=round(self.received_at - self.first_at) if self.first_at is not None else None,
+                      rtt_avg=average(totals.rtt_sum, totals.rtt_n), rtt_max=totals.rtt_max or None,
+                      jitter_in_avg=average(totals.jitter_in_sum, totals.jitter_n), jitter_in_max=totals.jitter_in_max if totals.jitter_n else None,
+                      jitter_out_avg=average(totals.jitter_out_sum, totals.jitter_n),
+                      kbps_in_avg=average(totals.kbps_in_sum, totals.kbps_n), kbps_out_avg=average(totals.kbps_out_sum, totals.kbps_n),
+                      loss_in_pct=round(100.0 * lost / (lost + received), 2) if received is not None and lost is not None and lost + received > 0 else None,
+                      loss_out_pct=round(min(100.0, 100.0 * lost_by_remote / sent), 2) if sent and lost_by_remote is not None else None,
+                      loss_in_max=round(totals.loss_in_max, 1), loss_out_max=round(totals.loss_out_max, 1),
+                      packets_in=received, packets_out=sent,
+                      r=round(r, 1), r_min=round(totals.r_min, 1), mos=round(mos(r), 2),
+                      poor_pct=round(100.0 * totals.poor / totals.samples, 1), silent_samples=totals.silent or None)
+        return {name: value for name, value in result.items() if value is not None}
 
     def summary(self, now):
         """The stream as shown: kbit/s each way, the packet loss since the previous
@@ -208,6 +334,7 @@ class JanusEvents(object, metaclass=Singleton):
         self._sweeper = None
         self._streams = {}      # handle id -> {(mid or media, substream): _Stream}
         self._sessions = {}     # handle id -> Janus session id
+        self._finished = {}     # handle id -> (when dropped, its streams): the totals, for the end of its call record
         self._first_push = True
         self.forwarder = _Forwarder()
 
@@ -236,6 +363,7 @@ class JanusEvents(object, metaclass=Singleton):
         self.forwarder.stop()
         self._streams.clear()
         self._sessions.clear()
+        self._finished.clear()
 
     def feed(self, events):
         if self._first_push:
@@ -281,27 +409,53 @@ class JanusEvents(object, metaclass=Singleton):
                 self._drop(handle)
 
     def _drop(self, handle_id):
-        self._streams.pop(handle_id, None)
+        streams = self._streams.pop(handle_id, None)
         self._sessions.pop(handle_id, None)
+        if streams:
+            self._finished[handle_id] = (time.monotonic(), streams)
 
     def _sweep(self):
-        limit = time.monotonic() - STALE_AFTER
-        for handle_id in [handle for handle, streams in self._streams.items() if all(stream.received_at < limit for stream in streams.values())]:
+        now = time.monotonic()
+        for handle_id in [handle for handle, streams in self._streams.items() if all(stream.received_at < now - STALE_AFTER for stream in streams.values())]:
             self._drop(handle_id)
+        for handle_id in [handle for handle, (dropped, streams) in self._finished.items() if dropped < now - FINISHED_KEEP]:
+            del self._finished[handle_id]
+
+    @staticmethod
+    def _names(streams):
+        """(name, stream) per stream: 'audio', 'video', 'video/<substream>' for a simulcast layer."""
+        names = {}
+        for stream in streams:
+            name = stream.media or str(stream.mid)
+            if stream.substream is not None:
+                name = '{}/{}'.format(name, stream.substream)
+            if name in names:
+                name = '{}/{}'.format(name, stream.mid)     # a second stream of the same medium
+            names[name] = stream
+        return names.items()
+
+    def report(self, handle_id):
+        """The quality of a handle's media over the call, live or dropped not long ago:
+        {'media': {name: _Stream.report}, 'r', 'mos', 'grade', 'basis', 'poor_pct'}, or None.
+        Audio decides the grade (the worst audio stream); without audio, the worst video stream."""
+        streams = self._streams.get(handle_id)
+        if streams is None:
+            streams = self._finished.get(handle_id, (None, {}))[1]
+        media = {name: stream.report() for name, stream in self._names(streams.values())}
+        media = {name: report for name, report in media.items() if report}
+        if not media:
+            return None
+        basis = 'audio' if any(report.get('media') == 'audio' for report in media.values()) else 'video'
+        scored = [report for report in media.values() if report.get('media', basis) == basis] or list(media.values())
+        worst = min(scored, key=lambda report: report['r'])
+        return dict(media=media, r=worst['r'], mos=worst['mos'], grade=grade(worst['r'], worst['poor_pct'] / 100.0),
+                    basis=basis, poor_pct=worst['poor_pct'])
 
     def stats(self, handle_id):
         """The streams of a handle as summarized by _Stream.summary, by medium
         ('audio', 'video', or 'video/<substream>' for simulcast layers); {} when none."""
         now = time.monotonic()
-        result = {}
-        for stream in self._streams.get(handle_id, {}).values():
-            name = stream.media or str(stream.mid)
-            if stream.substream is not None:
-                name = '{}/{}'.format(name, stream.substream)
-            if name in result:
-                name = '{}/{}'.format(name, stream.mid)     # a second stream of the same medium
-            result[name] = stream.summary(now)
-        return result
+        return {name: stream.summary(now) for name, stream in self._names(self._streams.get(handle_id, {}).values())}
 
     @property
     def handles(self):
