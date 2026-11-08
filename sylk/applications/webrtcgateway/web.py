@@ -41,6 +41,7 @@ from .account_storage import AccountStorage
 from .call_policy import CallPolicies
 from .sip_login import LoginError, TooManyAttempts, sip_login
 from .audio_level_udp import AudioLevelUDPClient
+from .cdr import CallRecords
 from .configuration import (BUILTIN_WEBSERVER, AccountStorageConfig,
                             CallLinksConfig, CassandraConfig, FileStorageConfig, GeneralConfig,
                             JanusConfig)
@@ -1768,6 +1769,18 @@ class AdminWebHandler(object, metaclass=Singleton):
                 pass
         return data
 
+    @staticmethod
+    def _answer_calls(deferred, result):
+        """Answer a /calls query (reactor thread), with the live media statistics of
+        the legs in progress on this node added as 'live' (CallRecords.live_stats)."""
+        records = CallRecords()
+        for leg in result.get('legs', ()):
+            if leg.get('ended_at') is None and leg.get('call_id') and leg.get('leg'):
+                stats = records.live_stats(leg['call_id'], leg['leg'])
+                if stats:
+                    leg['live'] = stats
+        deferred.callback(json.dumps(result))
+
     @app.route('/calls', methods=['GET'])
     def list_calls(self, request):
         self._check_auth(request)
@@ -1819,7 +1832,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                           'limit': limit, 'limited': limited, 'legs': [self._call_row(row) for row in rows[:limit]]}
             except Exception as e:
                 result = {'error': str(e)}
-            reactor.callFromThread(deferred.callback, json.dumps(result))
+            reactor.callFromThread(self._answer_calls, deferred, result)
 
         query()
         return deferred
@@ -1842,7 +1855,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                           'legs': [self._call_row(row, with_summary=True) for row in rows]}
             except Exception as e:
                 result = {'error': str(e)}
-            reactor.callFromThread(deferred.callback, json.dumps(result))
+            reactor.callFromThread(self._answer_calls, deferred, result)
 
         query()
         return deferred

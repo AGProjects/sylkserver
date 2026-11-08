@@ -2799,6 +2799,7 @@ class ConnectionHandler(object):
         session_info.init_outgoing(account_info, request.uri)
         session_info.update_media(request.sdp)
         session_info.cdr = self._call_leg(session_info, account_info)
+        session_info.cdr.media_owner = session_info
         self._cdr_save(session_info)   # with its Call-ID already when the backend chose it (Janus)
         Metrics().increment('sessions')
         Metrics().increment('sessions_video' if 'video' in session_info.media else 'sessions_audio')
@@ -3075,6 +3076,7 @@ class ConnectionHandler(object):
             leg.relayed_by = self.relayed_by
             leg.media = {media for media in ('audio', 'video') if 'm={}'.format(media) in (request.sdp or '')}
             leg.encryption = {medium: 'DTLS' for medium in leg.media}    # WebRTC: DTLS-SRTP to Janus
+            leg.media_owner = videoroom_session     # its publisher handle: what the participant sends
             videoroom_session.cdr = leg
             CallRecords().save(leg)
 
@@ -3828,6 +3830,7 @@ class ConnectionHandler(object):
         self.sip_sessions.add(session_info)
         session_info.call_id = session_info.call_id or call_id
         session_info.cdr = self._call_leg(session_info, account_info)
+        session_info.cdr.media_owner = session_info
         self._cdr_save(session_info)
         Metrics().increment('sessions')
         Metrics().increment('sessions_video' if 'video' in session_info.media else 'sessions_audio')

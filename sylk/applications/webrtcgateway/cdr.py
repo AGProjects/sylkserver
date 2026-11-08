@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import urllib.parse
+import weakref
 
 from application.notification import IObserver, NotificationCenter
 from application.python.types import Singleton
@@ -17,6 +18,7 @@ from zope.interface import implementer
 from sylk.configuration import ServerConfig, SIPConfig
 
 from .configuration import CassandraConfig, GeneralConfig
+from .janus_events import JanusEvents
 from .logger import log
 from .storage import CASSANDRA_MODULES_AVAILABLE, cassandra_error, run_in_cassandra_thread
 
@@ -79,6 +81,14 @@ class CallLeg(object):
         self.sip_backend = None
         self.call_link = None
         self.qos = {}   # qos_* columns, from the node's sylk-qos-server
+        # not written: what carries the leg's media in Janus (a session with a
+        # janus_handle), for the live statistics of the leg in progress
+        self.media_owner = None
+
+    @property
+    def janus_handle_id(self):
+        handle = getattr(self.media_owner, 'janus_handle', None)
+        return getattr(handle, 'id', None)
 
     @property
     def leg(self):
@@ -114,6 +124,7 @@ class CallRecords(object, metaclass=Singleton):
 
     def __init__(self):
         self._heartbeat = None
+        self._live = weakref.WeakValueDictionary()  # id(leg) -> the legs of this node in progress
 
     @property
     def heartbeat_path(self):
@@ -183,6 +194,10 @@ class CallRecords(object, metaclass=Singleton):
                 log.warning(f'[cdr] Could not end call leg {row.call_id} ({row.leg}): {cassandra_error(e)}')
 
     def save(self, leg):
+        if leg.ended_at is None:
+            self._live[id(leg)] = leg
+        else:
+            self._live.pop(id(leg), None)
         if not self.enabled:
             return
         if leg.app == 'webrtc' and leg.kind in ('call', 'videoroom') and leg.call_id is None and leg.ended_at is None:
@@ -207,6 +222,15 @@ class CallRecords(object, metaclass=Singleton):
         self.save(leg)
         if self.enabled and GeneralConfig.qos_server_url and leg.app == 'webrtc' and leg.kind == 'call' and leg.call_id and leg.answered_at:
             reactor.callFromThread(reactor.callLater, QOS_DELAY, self._fetch_qos, leg, 1)
+
+    def live_stats(self, call_id, leg):
+        """The media statistics Janus last reported for a leg in progress on this
+        node (JanusEvents.stats), by its call_id and leg columns; None when unknown."""
+        for candidate in list(self._live.values()):
+            if candidate.key == call_id and candidate.leg == leg and candidate.ended_at is None:
+                handle_id = candidate.janus_handle_id
+                return (JanusEvents().stats(handle_id) or None) if handle_id is not None else None
+        return None
 
     def _fetch_qos(self, leg, attempt):
         """Add the QoS summary of the node's sylk-qos-server to the leg (reactor thread).
