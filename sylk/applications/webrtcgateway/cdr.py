@@ -81,14 +81,40 @@ class CallLeg(object):
         self.sip_backend = None
         self.call_link = None
         self.qos = {}   # qos_* columns, from the node's sylk-qos-server
+        self.quality = {}   # quality* columns and the per-media averages, from the Janus statistics at its end
         # not written: what carries the leg's media in Janus (a session with a
         # janus_handle), for the live statistics of the leg in progress
         self.media_owner = None
+        self._janus_handle_id = None
 
     @property
     def janus_handle_id(self):
+        """The Janus handle of the leg's media; the last one known once its owner let go of it."""
         handle = getattr(self.media_owner, 'janus_handle', None)
-        return getattr(handle, 'id', None)
+        handle_id = getattr(handle, 'id', None)
+        if handle_id is not None:
+            self._janus_handle_id = handle_id
+        return self._janus_handle_id
+
+    def add_quality(self, report):
+        """The quality report of the leg's Janus media (JanusEvents.report) as columns:
+        the grade, R and MOS, and per medium (simulcast layers together: the worst of
+        their loss, RTT and jitter, the sum of their bandwidth) the averages."""
+        quality = dict(quality=report['grade'], quality_r=report['r'], quality_mos=report['mos'],
+                       quality_summary=json.dumps(report, separators=(',', ':')))
+        per_media = {name: {} for name in ('loss_pct', 'loss_out_pct', 'rtt_ms', 'jitter_ms', 'kbps_in', 'kbps_out')}
+        for name, stream in report.get('media', {}).items():
+            medium = stream.get('media') or name.split('/')[0]
+            for column, key, combine in (('loss_pct', 'loss_in_pct', max), ('loss_out_pct', 'loss_out_pct', max), ('rtt_ms', 'rtt_avg', max),
+                                         ('jitter_ms', 'jitter_in_avg', max), ('kbps_in', 'kbps_in_avg', sum), ('kbps_out', 'kbps_out_avg', sum)):
+                value = stream.get(key)
+                if value is None:
+                    continue
+                previous = per_media[column].get(medium)
+                per_media[column][medium] = float(value if previous is None else combine((previous, value)))
+        self.loss_pct.update(per_media.pop('loss_pct'))
+        quality.update({column: values for column, values in per_media.items() if values})
+        self.quality = quality
 
     @property
     def leg(self):
@@ -109,6 +135,7 @@ class CallLeg(object):
                       remote_rtp=dict(self.remote_rtp) or None, local_rtp=dict(self.local_rtp) or None, encryption=dict(self.encryption) or None, loss_pct=dict(self.loss_pct) or None, client_ip=self.client_ip, user_agent=self.user_agent,
                       relayed_by=self.relayed_by, sip_backend=self.sip_backend, call_link=self.call_link)
         values.update(self.qos)
+        values.update(self.quality)
         values = {name: (str(value) if isinstance(value, str) else value) for name, value in values.items() if value is not None}
         if isinstance(values.get('status'), str):
             values['status'] = int(values['status'])
@@ -196,6 +223,7 @@ class CallRecords(object, metaclass=Singleton):
     def save(self, leg):
         if leg.ended_at is None:
             self._live[id(leg)] = leg
+            leg.janus_handle_id     # remembered: the owner may let go of its handle before the leg ends
         else:
             self._live.pop(id(leg), None)
         if not self.enabled:
@@ -219,9 +247,23 @@ class CallRecords(object, metaclass=Singleton):
             leg.reason = str(reason)
         if status is not None:
             leg.status = int(status)
-        self.save(leg)
+        if leg.app == 'webrtc' and leg.answered_at is not None and leg.janus_handle_id is not None:
+            reactor.callFromThread(self._end_with_quality, leg)     # the Janus statistics are the reactor's
+        else:
+            self.save(leg)
         if self.enabled and GeneralConfig.qos_server_url and leg.app == 'webrtc' and leg.kind == 'call' and leg.call_id and leg.answered_at:
             reactor.callFromThread(reactor.callLater, QOS_DELAY, self._fetch_qos, leg, 1)
+
+    def _end_with_quality(self, leg):
+        """Write the end of a webrtc leg with the quality of its media over the call (reactor thread)."""
+        try:
+            report = JanusEvents().report(leg.janus_handle_id)
+            if report:
+                leg.add_quality(report)
+                log.info('Call quality of {} ({}): {grade}, R {r} MOS {mos}'.format(leg.key, leg.leg, **report))
+        except Exception as e:
+            log.warning('Call quality of {} ({}): {}'.format(leg.key, leg.leg, e))
+        self.save(leg)
 
     def live_stats(self, call_id, leg):
         """The media statistics Janus last reported for a leg in progress on this
@@ -303,7 +345,7 @@ class CallRecords(object, metaclass=Singleton):
         from .models.storage.cassandra import CallRecord, CallRecordByAccount, CallRecordByDay, CallRecordByMonth
         try:
             CallRecord.create(call_id=call_id, leg=leg, account=account, started_at=started_at, **values)
-            listed = {name: value for name, value in values.items() if name != 'qos_summary'}   # only in call_records
+            listed = {name: value for name, value in values.items() if name not in ('qos_summary', 'quality_summary')}   # only in call_records
             month = started_at.strftime('%Y-%m')
             if account:
                 CallRecordByAccount.create(account=account, month=month, started_at=started_at, call_id=call_id, leg=leg, **listed)

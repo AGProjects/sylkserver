@@ -165,6 +165,15 @@ class _CallRecordColumns(Model):
     qos_packets_in   = columns.BigInt(required=False)          # client -> server
     qos_packets_out  = columns.BigInt(required=False)          # server -> client
     qos_conclusion   = columns.Text(required=False)
+    # a webrtc leg's media as Janus reported it over the call (janus_events.py), written at its end
+    quality          = columns.Text(required=False)            # good / medium / bad: the E-model grade
+    quality_r        = columns.Float(required=False)           # E-model R factor, 0..100
+    quality_mos      = columns.Float(required=False)           # its MOS, 1..4.5
+    loss_out_pct     = columns.Map(columns.Text, columns.Float, required=False) # media -> % lost server -> client, as the client reported it
+    rtt_ms           = columns.Map(columns.Text, columns.Float, required=False) # media -> average RTT Janus <-> client
+    jitter_ms        = columns.Map(columns.Text, columns.Float, required=False) # media -> average jitter of what the client sends
+    kbps_in          = columns.Map(columns.Text, columns.Float, required=False) # media -> average kbit/s client -> server
+    kbps_out         = columns.Map(columns.Text, columns.Float, required=False) # media -> average kbit/s server -> client
 
 
 class CallRecord(_CallRecordColumns):
@@ -174,6 +183,7 @@ class CallRecord(_CallRecordColumns):
     account          = columns.Text(required=False)
     started_at       = columns.DateTime()
     qos_summary      = columns.Text(required=False)            # the QoS server's whole summary.json (only here: the listing tables keep rows small)
+    quality_summary  = columns.Text(required=False)            # the whole quality report of the leg's Janus media, JSON (only here)
 
 
 class CallRecordByAccount(_CallRecordColumns):

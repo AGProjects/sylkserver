@@ -1753,7 +1753,7 @@ class AdminWebHandler(object, metaclass=Singleton):
         data = {}
         for name in row._columns:
             value = getattr(row, name, None)
-            if name == 'qos_summary' and not with_summary:
+            if name in ('qos_summary', 'quality_summary') and not with_summary:
                 continue
             if isinstance(value, datetime.datetime):
                 value = (value if value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)).isoformat()
@@ -1762,11 +1762,12 @@ class AdminWebHandler(object, metaclass=Singleton):
             elif isinstance(value, (set, frozenset, list, tuple)) or (hasattr(value, '__iter__') and not isinstance(value, (str, bytes))):
                 value = sorted(value)
             data[name] = value
-        if with_summary and data.get('qos_summary'):
-            try:
-                data['qos_summary'] = json.loads(data['qos_summary'])
-            except ValueError:
-                pass
+        for name in ('qos_summary', 'quality_summary'):
+            if with_summary and data.get(name):
+                try:
+                    data[name] = json.loads(data[name])
+                except ValueError:
+                    pass
         return data
 
     @staticmethod
