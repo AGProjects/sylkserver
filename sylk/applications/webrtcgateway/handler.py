@@ -225,12 +225,19 @@ class AccountInfo(object):
         self.registration_failure_count = 0
         self.last_register_time = 0       # time.monotonic() of the last attempt actually sent to janus
         self.register_retry_timer = None  # IDelayedCall for a coalesced, deferred attempt
+        self.token_renew_timer = None     # IDelayedCall renewing the API token expiry while registered
 
     def cancel_register_retry(self):
         if self.register_retry_timer is not None:
             if self.register_retry_timer.active():
                 self.register_retry_timer.cancel()
             self.register_retry_timer = None
+
+    def cancel_token_renew(self):
+        if self.token_renew_timer is not None:
+            if self.token_renew_timer.active():
+                self.token_renew_timer.cancel()
+            self.token_renew_timer = None
 
     @property
     def uri(self):
@@ -1579,6 +1586,7 @@ class ConnectionHandler(object):
             # when it destroys a session, so we only remove our event handlers and issue a destroy request for the session.
             for account_info in list(self.accounts_map.values()):
                 account_info.cancel_register_retry()
+                account_info.cancel_token_renew()
                 if account_info.sip_backend is not None:
                     account_info.sip_backend.connection_lost()
 
@@ -2170,6 +2178,7 @@ class ConnectionHandler(object):
             raise APIError('Unknown account specified for remove: {request.account}'.format(request=request))
 
         account_info.cancel_register_retry()
+        account_info.cancel_token_renew()
 
         # cleanup in case the client didn't unregister before removing the account
         account_info.sip_backend.release()
@@ -2274,6 +2283,7 @@ class ConnectionHandler(object):
         # An explicit unregister ends any pending retry and clears the backoff
         # history, so a subsequent user-driven register is attempted at once.
         account_info.cancel_register_retry()
+        account_info.cancel_token_renew()
         account_info.registration_failure_count = 0
         account_info.last_register_time = 0
 
@@ -2750,6 +2760,7 @@ class ConnectionHandler(object):
                 self.log.messaging.info('generating new API token for {}'.format(account))
             storage.add_account_token(account=account, token=token)
             self.send(sylkrtc.AccountRegisteredEvent(account=account, api_token=token))
+            self._schedule_token_renew(account_info, token)
 
         def failed(failure):
             self.log.messaging.warning('API token of {} not available: {}'.format(account, failure.getErrorMessage()))
@@ -2757,6 +2768,46 @@ class ConnectionHandler(object):
                 self.send(sylkrtc.AccountRegisteredEvent(account=account))
 
         defer.maybeDeferred(storage.get_account_token, account).addCallbacks(send, failed)
+
+    # The token expiry is renewed when a registration starts (_send_registered),
+    # but a SIP re-REGISTER does not get there: a client that stays registered
+    # longer than the token lifetime (storage.API_TOKEN_TTL) would be left with
+    # an expired token. Renew it once a day for as long as the account stays
+    # registered on this connection.
+    TOKEN_RENEW_INTERVAL = 24 * 3600
+
+    def _schedule_token_renew(self, account_info, token):
+        account_info.cancel_token_renew()
+        account_info.token_renew_timer = reactor.callLater(self.TOKEN_RENEW_INTERVAL, self._renew_token, account_info, token)
+
+    def _renew_token(self, account_info, token):
+        account_info.token_renew_timer = None
+        account = account_info.id
+
+        def current():
+            return account_info.registration_state == 'registered' and self.accounts_map.get(account) is account_info
+
+        if not current():
+            return
+        storage = MessageStorage()
+
+        def renew(stored):
+            if not current():
+                return
+            if stored == token:
+                storage.add_account_token(account=account, token=token)
+                self._schedule_token_renew(account_info, token)
+            else:
+                # expired after all, or replaced: give the client the current one
+                self.log.messaging.info('API token of {} changed, sending the current one'.format(account))
+                self._send_registered(account_info)
+
+        def failed(failure):
+            self.log.messaging.warning('API token of {} not renewed: {}'.format(account, failure.getErrorMessage()))
+            if current():
+                self._schedule_token_renew(account_info, token)
+
+        defer.maybeDeferred(storage.get_account_token, account).addCallbacks(renew, failed)
 
     def _RH_session_create(self, request):
         if request.session in self.sip_sessions:
