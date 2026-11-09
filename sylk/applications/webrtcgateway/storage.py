@@ -572,8 +572,9 @@ class FileMessageStorage(object):
     def add_account_token(self, account, token):
         timestamp = datetime.datetime.now()
         if account not in self._accounts:
+            # as the Cassandra backend: logged, not raised (no caller waits on the store)
             log.error(f'Updating API token for {account} failed')
-            return StorageError
+            return
         self._accounts[account]['api_token'] = token
         self._accounts[account]['token_expire'] = timestamp + datetime.timedelta(seconds=API_TOKEN_TTL)
         self._save()
