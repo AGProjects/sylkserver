@@ -83,6 +83,8 @@ class CallLeg(object):
         self.remote_user_agent = None   # the far end's, on the SIP side of a webrtc leg
         self.sip_local_rtp = {}         # media -> our RTP endpoint on the SIP side
         self.sip_remote_rtp = {}        # media -> the far end's RTP endpoint, as its SDP has it
+        self.from_tag = None            # the SIP dialog's tags
+        self.to_tag = None
         self.qos = {}   # qos_* columns, from the node's sylk-qos-server
         self.quality = {}   # quality* columns and the per-media averages, from the Janus statistics at its end
         # not written: what carries the leg's media in Janus (a session with a
@@ -138,7 +140,7 @@ class CallLeg(object):
                       remote_rtp=dict(self.remote_rtp) or None, local_rtp=dict(self.local_rtp) or None, encryption=dict(self.encryption) or None, loss_pct=dict(self.loss_pct) or None, client_ip=self.client_ip, user_agent=self.user_agent,
                       relayed_by=self.relayed_by, sip_backend=self.sip_backend, call_link=self.call_link,
                       remote_user_agent=self.remote_user_agent, sip_local_rtp=dict(self.sip_local_rtp) or None,
-                      sip_remote_rtp=dict(self.sip_remote_rtp) or None)
+                      sip_remote_rtp=dict(self.sip_remote_rtp) or None, from_tag=self.from_tag, to_tag=self.to_tag)
         values.update(self.qos)
         values.update(self.quality)
         values = {name: (str(value) if isinstance(value, str) else value) for name, value in values.items() if value is not None}
@@ -433,6 +435,11 @@ class SessionCallRecord(object):
         if not streams:
             return      # keep what was learned (the streams are gone at the end of some sessions)
         self.leg.media = {stream.type for stream in streams}
+        invitation = getattr(self.session, '_invitation', None)
+        for name in ('from', 'to'):     # the dialog's tags
+            tag = getattr(getattr(invitation, '{}_header'.format(name), None), 'tag', None)
+            if tag:
+                setattr(self.leg, '{}_tag'.format(name), _text(tag))
         for stream in streams:
             if stream.type not in ('audio', 'video'):
                 continue

@@ -799,6 +799,12 @@ class SIPSimpleCall(SIPCallBackend):
             user_agent = getattr(self.session, 'remote_user_agent', None) if self.session is not None else None
             if user_agent:
                 session_info.remote_user_agent = _text(user_agent)
+            # the dialog's tags
+            invitation = getattr(self.session, '_invitation', None) if self.session is not None else None
+            for name in ('from', 'to'):
+                tag = getattr(getattr(invitation, '{}_header'.format(name), None), 'tag', None)
+                if tag:
+                    setattr(session_info, '{}_tag'.format(name), _text(tag))
         except Exception as e:
             self.log.warning('sipsimple: cannot record the SIP side of the call: {}'.format(e))
 

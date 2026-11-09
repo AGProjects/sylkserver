@@ -306,6 +306,8 @@ class SIPSessionInfo(object):
         self.remote_user_agent = None  # the far end's User-Agent / Server header (sipsimple backend)
         self.sip_local_rtp = {}        # media type -> our RTP endpoint on the SIP side (NoSIP's)
         self.sip_remote_rtp = {}       # media type -> the far end's RTP endpoint, as its SDP has it (often a media relay)
+        self.from_tag = None           # the SIP dialog's From and To tags (sipsimple backend)
+        self.to_tag = None
         self.slow_download = False
         self.slow_upload = False
         self.call_link = None          # dict(account, id, name, display_name) when calling a temporary call link
@@ -3913,6 +3915,8 @@ class ConnectionHandler(object):
         leg.remote_user_agent = getattr(session_info, 'remote_user_agent', None) or leg.remote_user_agent
         leg.sip_local_rtp = dict(getattr(session_info, 'sip_local_rtp', None) or {}) or leg.sip_local_rtp
         leg.sip_remote_rtp = dict(getattr(session_info, 'sip_remote_rtp', None) or {}) or leg.sip_remote_rtp
+        leg.from_tag = getattr(session_info, 'from_tag', None) or leg.from_tag
+        leg.to_tag = getattr(session_info, 'to_tag', None) or leg.to_tag
         return leg
 
     def _cdr_save(self, session_info):

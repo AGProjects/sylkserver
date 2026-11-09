@@ -369,7 +369,7 @@ def as_dict(row):
 CSV_COLUMNS = ['call_id', 'started_at', 'answered_at', 'ended_at', 'duration', 'app', 'kind', 'direction', 'account',
                'remote', 'remote_display', 'node', 'status', 'reason', 'media', 'encryption', 'loss_pct', 'remote_rtp', 'local_rtp', 'client_ip', 'user_agent',
                'sip_backend', 'call_link', 'room', 'relayed_by', 'quality', 'quality_r', 'quality_mos', 'loss_out_pct', 'rtt_ms', 'jitter_ms',
-               'kbps_in', 'kbps_out', 'remote_user_agent', 'sip_local_rtp', 'sip_remote_rtp', 'leg']
+               'kbps_in', 'kbps_out', 'remote_user_agent', 'sip_local_rtp', 'sip_remote_rtp', 'from_tag', 'to_tag', 'leg']
 
 
 def export(rows, path):
