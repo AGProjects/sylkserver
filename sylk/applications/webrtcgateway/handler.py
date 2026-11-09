@@ -2735,33 +2735,29 @@ class ConnectionHandler(object):
     def _client_ip(self):
         return self._client_addr()[0]
 
-    def _send_api_token(self, account_info):
-        """Give the client the account's API token, as an application/sylk-api-token message
-        (what SIP clients get for asking), once its registration proved it the account's. It
-        authorises its file uploads on any node, those that land on another node than its
-        WebSocket. One token per account, kept as issued (sip_handlers._handle_generate_token);
-        each registration refreshes its expiry. Not journalled."""
+    def _send_registered(self, account_info):
+        """Tell the client its account registered, with the account's API token (message
+        history, account storage): the registration proved the device the account's. One
+        token per account, kept as issued (sip_handlers._handle_generate_token); each
+        registration refreshes its expiry. Sent without the token if it cannot be had."""
         storage = MessageStorage()
         account = account_info.id
 
         def send(token):
+            if account_info.registration_state != 'registered' or self.accounts_map.get(account) is not account_info:
+                return      # unregistered, failed or removed while the token was looked up
             if not token:
                 token = secrets.token_urlsafe()
                 self.log.messaging.info('generating new API token for {}'.format(account))
             storage.add_account_token(account=account, token=token)
-            content = json.dumps({'token': token,
-                                  'url': f'{web_server.url}/webrtcgateway/messages/history/{account}',
-                                  'storage_url': f'{web_server.url}/webrtcgateway/storage/{account}'})
-            self.send(sylkrtc.AccountMessageEvent(account=account,
-                                                  sender=sylkrtc.SIPIdentity(uri=account, display_name=''),
-                                                  content=content,
-                                                  content_type='application/sylk-api-token',
-                                                  timestamp=str(ISOTimestamp.now()),
-                                                  disposition_notification=[],
-                                                  message_id=str(uuid.uuid4())))
+            self.send(sylkrtc.AccountRegisteredEvent(account=account, api_token=token,
+                                                     history_url=f'{web_server.url}/webrtcgateway/messages/history/{account}',
+                                                     storage_url=f'{web_server.url}/webrtcgateway/storage/{account}'))
 
         def failed(failure):
-            self.log.messaging.warning('API token of {} not sent: {}'.format(account, failure.getErrorMessage()))
+            self.log.messaging.warning('API token of {} not available: {}'.format(account, failure.getErrorMessage()))
+            if account_info.registration_state == 'registered' and self.accounts_map.get(account) is account_info:
+                self.send(sylkrtc.AccountRegisteredEvent(account=account))
 
         defer.maybeDeferred(storage.get_account_token, account).addCallbacks(send, failed)
 
@@ -3807,7 +3803,6 @@ class ConnectionHandler(object):
             Metrics().increment('registrations')
             Metrics().mark('accounts', account_info.id)
 
-            self.send(sylkrtc.AccountRegisteredEvent(account=account_info.id))
             # the device proved it is the account's: record it (devices.py)
             devices.seen(account_info.id, account_info.device_id, account_info.device_name, account_info.user_agent,
                          self._client_ip(), 'websocket')
@@ -3818,9 +3813,7 @@ class ConnectionHandler(object):
                 self.log.connections.info('registered{}'.format(self._sip_backend_note(account_info)))
             storage = MessageStorage()
             storage.add_account(account=account_info.id)
-            if not getattr(account_info, 'api_token_sent', False):
-                account_info.api_token_sent = True     # once per connection, not at each re-registration
-                self._send_api_token(account_info)
+            self._send_registered(account_info)
             if 'pn_app' in account_info.contact_params:
                 token_storage = TokenStorage()
                 token_storage.add(account_info.id, account_info.contact_params, account_info.user_agent)

@@ -344,6 +344,11 @@ class AccountRegisteringEvent(AccountRegistrationStateEvent):
 
 class AccountRegisteredEvent(AccountRegistrationStateEvent):
     state = FixedValueProperty('registered')
+    # the account's API token (message history, account storage), given to the
+    # device now that its registration proved it the account's
+    api_token = StringProperty(optional=True)
+    history_url = StringProperty(optional=True)
+    storage_url = StringProperty(optional=True)
 
 
 class AccountRegistrationFailedEvent(AccountRegistrationStateEvent):
