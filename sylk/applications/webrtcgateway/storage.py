@@ -30,6 +30,11 @@ from .models import xcap
 __all__ = 'TokenStorage',
 
 
+# Lifetime of an account's API token (message history, account storage, file
+# uploads), the same for both storage backends. Renewed on every store.
+API_TOKEN_TTL = 31 * 24 * 3600
+
+
 def location_track_session_id(content_type, content, metadata=None):
     """Session/origin id shared by every tick of one live-location track.
 
@@ -570,7 +575,7 @@ class FileMessageStorage(object):
             log.error(f'Updating API token for {account} failed')
             return StorageError
         self._accounts[account]['api_token'] = token
-        self._accounts[account]['token_expire'] = timestamp + datetime.timedelta(seconds=26784000)
+        self._accounts[account]['token_expire'] = timestamp + datetime.timedelta(seconds=API_TOKEN_TTL)
         self._save()
 
     @run_in_thread('file-io')
@@ -919,7 +924,7 @@ class CassandraMessageStorage(object):
     def add_account_token(self, account, token):
         try:
             chat_account = ChatAccount.objects(account=account)[0]
-            chat_account.ttl(2678400).update(api_token=token)
+            chat_account.ttl(API_TOKEN_TTL).update(api_token=token)
         except IndexError:
             log.error(f'Updating API token for {account} failed')
             raise StorageError
