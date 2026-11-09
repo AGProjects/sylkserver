@@ -47,7 +47,6 @@ from zope.interface import implementer
 from sylk.accounts import DefaultAccount
 from sylk.configuration import SIPConfig, ThorNodeConfig
 from sylk.session import Session
-from sylk.web import server as web_server
 
 from . import call_links
 from .call_policy import CallPolicies, is_anonymous
@@ -2750,9 +2749,7 @@ class ConnectionHandler(object):
                 token = secrets.token_urlsafe()
                 self.log.messaging.info('generating new API token for {}'.format(account))
             storage.add_account_token(account=account, token=token)
-            self.send(sylkrtc.AccountRegisteredEvent(account=account, api_token=token,
-                                                     history_url=f'{web_server.url}/webrtcgateway/messages/history/{account}',
-                                                     storage_url=f'{web_server.url}/webrtcgateway/storage/{account}'))
+            self.send(sylkrtc.AccountRegisteredEvent(account=account, api_token=token))
 
         def failed(failure):
             self.log.messaging.warning('API token of {} not available: {}'.format(account, failure.getErrorMessage()))
