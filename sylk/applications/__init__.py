@@ -236,6 +236,18 @@ class BlacklistHandler(object):
         self._append(self._txt_path, '%s\n' % ip_str)
         self._append(self._log_path, '%s %s\n' % (datetime.now().isoformat(), message))
 
+    def unblacklist(self, ip_str):
+        self.blacklisted.discard(ip_str)
+        message = 'removed %s from the blacklist, it is a trusted peer' % ip_str
+        log.info(message)
+        if self._txt_path:
+            try:
+                with open(self._txt_path, 'w') as f:
+                    f.writelines('%s\n' % ip for ip in sorted(self.blacklisted))
+            except OSError:
+                pass
+        self._append(self._log_path, '%s %s\n' % (datetime.now().isoformat(), message))
+
     def _append(self, path, line):
         if not path:
             return
@@ -401,11 +413,22 @@ class IncomingRequestHandler(object, metaclass=Singleton):
             IncomingRequestHandler._peer_ip(peer_address),
             IncomingRequestHandler._header_uri(headers, 'From'))
 
+    def _blacklisted(self, peer_address):
+        peer_ip = self._peer_ip(peer_address)
+        if not self.blacklist_handler.is_blacklisted(peer_ip):
+            return False
+        try:
+            self.authorization_handler.authorize_source(peer_address.ip)
+        except UnauthorizedRequest:
+            return True
+        self.blacklist_handler.unblacklist(peer_ip)
+        return False
+
     def _NH_SIPSessionNewIncoming(self, notification):
         session = notification.sender
         peer_ip = self._peer_ip(session.peer_address)
-        if self.blacklist_handler.is_blacklisted(peer_ip):
-            session.reject(403)
+        if self._blacklisted(session.peer_address):
+            session.reject(403, 'Blacklisted')
             return
         try:
             self.authorization_handler.authorize_source(session.peer_address.ip)
@@ -413,8 +436,9 @@ class IncomingRequestHandler(object, metaclass=Singleton):
             log.info('rejected 403 INVITE %s from peer %s, From %s — %s' % (
                 session.request_uri, peer_ip,
                 session.remote_identity.uri, e))
-            session.reject(403)
-            self.blacklist_handler.record_rejection(peer_ip)
+            session.reject(403, 'Untrusted Source')
+            if not e.transient:
+                self.blacklist_handler.record_rejection(peer_ip)
             return
         try:
             self.call_limit_handler.check(session.peer_address.ip)
@@ -438,7 +462,7 @@ class IncomingRequestHandler(object, metaclass=Singleton):
     def _NH_SIPIncomingSubscriptionGotSubscribe(self, notification):
         subscribe_request = notification.sender
         peer_ip = self._peer_ip(subscribe_request.peer_address)
-        if self.blacklist_handler.is_blacklisted(peer_ip):
+        if self._blacklisted(subscribe_request.peer_address):
             subscribe_request.reject(403)
             return
         try:
@@ -448,7 +472,8 @@ class IncomingRequestHandler(object, metaclass=Singleton):
                 'SUBSCRIBE', notification.data.request_uri,
                 subscribe_request.peer_address, notification.data.headers), e))
             subscribe_request.reject(403)
-            self.blacklist_handler.record_rejection(peer_ip)
+            if not e.transient:
+                self.blacklist_handler.record_rejection(peer_ip)
             return
         try:
             app = self.get_application(notification.data.request_uri, notification.data.headers)
@@ -463,7 +488,7 @@ class IncomingRequestHandler(object, metaclass=Singleton):
     def _NH_SIPIncomingReferralGotRefer(self, notification):
         refer_request = notification.sender
         peer_ip = self._peer_ip(refer_request.peer_address)
-        if self.blacklist_handler.is_blacklisted(peer_ip):
+        if self._blacklisted(refer_request.peer_address):
             refer_request.reject(403)
             return
         try:
@@ -473,7 +498,8 @@ class IncomingRequestHandler(object, metaclass=Singleton):
                 'REFER', notification.data.request_uri,
                 refer_request.peer_address, notification.data.headers), e))
             refer_request.reject(403)
-            self.blacklist_handler.record_rejection(peer_ip)
+            if not e.transient:
+                self.blacklist_handler.record_rejection(peer_ip)
             return
         try:
             app = self.get_application(notification.data.request_uri, notification.data.headers)
@@ -489,8 +515,8 @@ class IncomingRequestHandler(object, metaclass=Singleton):
         request = notification.sender
         method = notification.data.method
         peer_ip = self._peer_ip(request.peer_address)
-        if self.blacklist_handler.is_blacklisted(peer_ip):
-            request.answer(403)
+        if self._blacklisted(request.peer_address):
+            request.answer(403, reason='Blacklisted')
             return
         if method not in ('MESSAGE', 'PUBLISH'):
             log.info('rejected 405 %s — only MESSAGE and PUBLISH are accepted as out-of-dialog requests' % self._request_summary(
@@ -504,8 +530,9 @@ class IncomingRequestHandler(object, metaclass=Singleton):
             log.info('rejected 403 %s — %s' % (self._request_summary(
                 method, notification.data.request_uri,
                 request.peer_address, notification.data.headers), e))
-            request.answer(403)
-            self.blacklist_handler.record_rejection(peer_ip)
+            request.answer(403, reason='Untrusted Source')
+            if not e.transient:
+                self.blacklist_handler.record_rejection(peer_ip)
             return
         try:
             app = self.get_application(notification.data.request_uri, notification.data.headers)
@@ -522,7 +549,9 @@ class IncomingRequestHandler(object, metaclass=Singleton):
 
 
 class UnauthorizedRequest(Exception):
-    pass
+    def __init__(self, message, transient=False):
+        super().__init__(message)
+        self.transient = transient  # the ACL is not complete yet: not held against the source
 
 
 @implementer(IObserver)
@@ -532,6 +561,7 @@ class AuthorizationHandler(object):
         self.state = None
         self.trusted_peers = SIPConfig.trusted_peers
         self.thor_nodes = []
+        self.thor_ready = False
 
     @property
     def include_thor(self):
@@ -572,6 +602,10 @@ class AuthorizationHandler(object):
             if addr_long & range[1] == range[0]:
                 return True
         if ThorNodeConfig.enabled and self.include_thor:
+            if not self.thor_ready:
+                raise UnauthorizedRequest(
+                    'source IP %s not in any of %d trusted_peers, Thor network not known yet' %
+                    (ip_str, len(self.trusted_peers)), transient=True)
             raise UnauthorizedRequest(
                 'source IP %s not in any of %d thor_nodes or %d trusted_peers' %
                 (ip_str, len(self.thor_nodes), len(self.trusted_peers)))
@@ -586,6 +620,7 @@ class AuthorizationHandler(object):
 
     def _NH_ThorNetworkGotUpdate(self, notification):
         self.thor_nodes = [NetworkRange(node.decode()) for node in chain.from_iterable(n.nodes for n in list(notification.data.networks.values()))]
+        self.thor_ready = True
 
 
 class CallLimitExceeded(Exception):
