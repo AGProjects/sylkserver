@@ -381,10 +381,12 @@ class CallRecords(object, metaclass=Singleton):
             log.warning('Could not write the call record of {} ({}): {}'.format(call_id, leg, cassandra_error(e)))
 
 
-def encryption_type(stream):
-    """DTLS / SDES / ZRTP for an RTP stream whose encryption is active, else None."""
+def encryption_type(stream, active=None):
+    """DTLS / SDES / ZRTP for an RTP stream whose encryption is active, else None.
+    active=True skips reading encryption.active, which must not be read while
+    the stream's media is stopped (only while it runs or from its notifications)."""
     encryption = getattr(stream, 'encryption', None)
-    if encryption is None or not getattr(encryption, 'active', False):
+    if encryption is None or not (active or getattr(encryption, 'active', False)):
         return None
     kind = str(getattr(encryption, 'type', '') or '').upper()
     for name in ('ZRTP', 'DTLS', 'SDES'):
@@ -427,10 +429,11 @@ class SessionCallRecord(object):
         user_agent = getattr(session, 'remote_user_agent', None)
         self.leg.user_agent = _text(user_agent) if user_agent else None
         self._live = None
+        self._streams = set()
         CallRecords().save(self.leg)
         NotificationCenter().add_observer(self, sender=session)
 
-    def _media(self):
+    def _media(self, encryption=False):
         streams = list(getattr(self.session, 'streams', None) or [])
         if not streams:
             return      # keep what was learned (the streams are gone at the end of some sessions)
@@ -449,8 +452,22 @@ class SessionCallRecord(object):
             local = self._endpoint(stream, 'local')
             if local:
                 self.leg.local_rtp[stream.type] = local
-        self.leg.encryption.update({stream.type: kind for stream, kind in ((stream, encryption_type(stream)) for stream in streams) if kind})
+        if encryption:
+            self.leg.encryption.update({stream.type: kind for stream, kind in ((stream, encryption_type(stream)) for stream in streams) if kind})
         self._loss(streams)
+
+    def _observe_streams(self, streams):
+        center = NotificationCenter()
+        for stream in streams or ():
+            if stream.type in ('audio', 'video') and stream not in self._streams:
+                self._streams.add(stream)
+                center.add_observer(self, sender=stream)
+
+    def _forget_streams(self):
+        center = NotificationCenter()
+        for stream in self._streams:
+            center.discard_observer(self, sender=stream)
+        self._streams.clear()
 
     def _endpoint(self, stream, side):
         """'ip:port' of a stream's RTP, side 'remote' or 'local', or None while either is unknown.
@@ -500,8 +517,9 @@ class SessionCallRecord(object):
 
     def _update(self):
         """Every LIVE_INTERVAL seconds while the session runs: what changed since -- the
-        RTP endpoints (known only once ICE completed, which can be after the start),
-        the encryption (ZRTP becomes active after the start), the packet loss so far."""
+        RTP endpoints (known only once ICE completed, which can be after the start)
+        and the packet loss so far; encryption enabled later (ZRTP) comes from the
+        streams' notifications."""
         previous = (dict(self.leg.remote_rtp), dict(self.leg.local_rtp), dict(self.leg.encryption), dict(self.leg.loss_pct))
         self._media()
         if (self.leg.remote_rtp, self.leg.local_rtp, self.leg.encryption, self.leg.loss_pct) != previous:
@@ -523,19 +541,31 @@ class SessionCallRecord(object):
             handler(notification)
 
     def _NH_SIPSessionDidStart(self, notification):
-        self._media()
+        self._media(encryption=True)
+        self._observe_streams(getattr(self.session, 'streams', None))
         CallRecords().answered(self.leg)
         reactor.callFromThread(self._start_live)
 
+    def _NH_SIPSessionDidRenegotiateStreams(self, notification):
+        self._observe_streams(getattr(notification.data, 'added_streams', None))
+
+    def _NH_RTPStreamDidEnableEncryption(self, notification):
+        kind = encryption_type(notification.sender, active=True)
+        if kind and self.leg.encryption.get(notification.sender.type) != kind:
+            self.leg.encryption[notification.sender.type] = kind
+            CallRecords().save(self.leg)
+
     def _NH_SIPSessionDidEnd(self, notification):
         notification.center.remove_observer(self, sender=self.session)
+        self._forget_streams()
         reactor.callFromThread(self._stop_live)
-        self._media()   # ZRTP may have become active after the start; the loss over the whole call
+        self._media()   # the loss over the whole call
         originator = getattr(notification.data, 'originator', None)
         CallRecords().ended(self.leg, 'ended by {}'.format('the caller' if originator == 'remote' else 'the server') if originator else 'ended')
 
     def _NH_SIPSessionDidFail(self, notification):
         notification.center.remove_observer(self, sender=self.session)
+        self._forget_streams()
         reactor.callFromThread(self._stop_live)
         data = notification.data
         reason = getattr(data, 'reason', None) or getattr(data, 'failure_reason', None) or 'failed'
