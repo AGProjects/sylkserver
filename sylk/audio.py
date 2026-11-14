@@ -29,7 +29,7 @@ from application.python.types import Singleton
 from sipsimple.audio import AudioBridge, AudioConference, AudioDevice, RootAudioBridge
 from sipsimple.core import AudioMixer
 
-__all__ = ('mixer_pool', 'assign_stream_mixer', 'PooledAudioConference')
+__all__ = ('mixer_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference')
 
 
 class MixerPool(object, metaclass=Singleton):
@@ -228,3 +228,24 @@ class PooledAudioConference(AudioConference):
         self.streams = []
         self._lock = RLock()
         self.bridge.add(self.device)
+
+
+_stereo_mixer = None
+_stereo_roots = None
+
+
+def stereo_mixer():
+    """The stereo mixer (48 kHz, 2 channels, no echo canceller): for stereo calls, e.g. playback sections with
+    stereo = True. Made on first use; one for the process. None with an SDK without stereo audio (python3-sipsimple
+    5.7: AudioMixer channel_count): the call stays mono."""
+    global _stereo_mixer, _stereo_roots
+    if _stereo_mixer is None:
+        try:
+            mixer = AudioMixer(None, None, 48000, 0, 9999, channel_count=2)
+        except TypeError:
+            return None
+        device = AudioDevice(mixer)
+        bridge = RootAudioBridge(mixer)
+        bridge.add(device)
+        _stereo_mixer, _stereo_roots = mixer, (bridge, device)
+    return _stereo_mixer

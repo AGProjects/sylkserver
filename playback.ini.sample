@@ -23,13 +23,39 @@
 ; rtp_statistics_log = <log_dir>/playback/rtp.log
 ; rtp_statistics_interval = 5
 
+; Stereo: the caller gets the file in stereo when it asks for stereo Opus
+; (fmtp stereo=1), mono otherwise; no echo canceller. Needs python3-sipsimple
+; 5.7 (stereo audio)
+; stereo = False
+
+; Start each call at a random place in the file (within its first 80%), not
+; at its beginning. Needs python3-sipsimple 5.7
+; random_index = False
+
 ; [test@conference.example.com]
 ; file = test.wav
-; enable_video, answer_delay, timeout and enable_chuck_norris_reply can be overridden here
+; A section has file or directory, not both; neither: it plays silence.
+; enable_video, answer_delay, timeout, enable_chuck_norris_reply, stereo and
+; random_index can be overridden here
 
-; Leave 'file' unset to play silence instead of a wav file:
+; Leave file and directory unset to play silence:
 ; [silence@conference.example.com]
 ; timeout = 30
+
+; Files other than WAV (FLAC, MP3, Ogg...) are converted once to a 16 bit
+; 48 kHz WAV (stereo when the section is) with ffmpeg, else GStreamer
+; (gst-launch-1.0), else flac -d for FLAC; kept in <tmp>/sylkserver-playback
+; and made again when the file changes:
+; [music@conference.example.com]
+; file = /srv/music/Test.flac
+; stereo = True
+
+; directory: each call plays one of its audio files (or of its folders'),
+; picked at random; random_index still applies to it:
+; [radio@conference.example.com]
+; directory = /srv/music/
+; stereo = True
+; random_index = True
 
 [playback]
 file = moh/Cool_Grass_vbr.wav
