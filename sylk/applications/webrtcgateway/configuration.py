@@ -418,6 +418,7 @@ class RoomConfig(ConfigSection):
     video_disabled = False
     invite_participants = ConfigSetting(type=SIPAddressList, value=[])
     persistent = False
+    stereo = False      # stereo audio whoever makes the room (else: when its creator offers stereo Opus)
 
 
 class VideoroomConfiguration(object):

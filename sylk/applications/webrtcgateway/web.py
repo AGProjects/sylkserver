@@ -411,6 +411,7 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
             sip_roster = [{'uri': entry.get('uri'), 'display_name': entry.get('display_name'), 'muted': entry.get('muted')}
                           for entry in list(getattr(videoroom, 'sip_participants', None) or [])]
             result['videoroom'] = {'uri': videoroom.uri, 'janus_room_id': videoroom.id, 'audio': videoroom.audio, 'video': videoroom.video,
+                                   'stereo': bool(getattr(videoroom, 'stereo', False)),
                                    'duration': int(time.time() - videoroom.start_time),
                                    'max_bitrate': getattr(videoroom.config, 'max_bitrate', None),
                                    'video_rule': _room_video_rule(videoroom),
@@ -1426,6 +1427,7 @@ class AdminWebHandler(object, metaclass=Singleton):
             'type': kind,
             'uri': notification.data.uri,
             'janus_room_id': notification.data.janus_room_id,
+            'stereo': bool(getattr(notification.data, 'stereo', False)),
         }
         line = ('data: ' + json.dumps(payload) + '\n\n').encode('utf-8')
         for req in list(self._event_subscribers):
@@ -3684,6 +3686,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                 'uri': room.uri,
                 'janus_room_id': room.id,
                 'sessions': sessions,
+                'stereo': bool(getattr(room, 'stereo', False)),
             })
         return json.dumps({'rooms': rooms})
 
@@ -3706,6 +3709,7 @@ class AdminWebHandler(object, metaclass=Singleton):
             'uri': room.uri,
             'janus_room_id': room.id,
             'sessions': sessions,
+            'stereo': bool(getattr(room, 'stereo', False)),
         })
 
     @app.route('/rooms/by-id/<int:janus_room_id>', methods=['GET'])
@@ -3727,6 +3731,7 @@ class AdminWebHandler(object, metaclass=Singleton):
             'uri': room.uri,
             'janus_room_id': room.id,
             'sessions': sessions,
+            'stereo': bool(getattr(room, 'stereo', False)),
         })
 
     @staticmethod
@@ -4042,6 +4047,8 @@ class AdminWebHandler(object, metaclass=Singleton):
             type:  "room-created" | "room-destroyed"
             uri:   the room's SIP URI
             janus_room_id: numeric Janus room id
+            stereo: whether the room has stereo audio (the audio bridge
+                    then joins the SIP conference room in stereo)
 
         Klein keeps the response open as long as the Deferred we return
         below stays unfired. It fires only when the client disconnects.
@@ -4061,6 +4068,7 @@ class AdminWebHandler(object, metaclass=Singleton):
                 'type': 'room-created',
                 'uri': room.uri,
                 'janus_room_id': room.id,
+                'stereo': bool(getattr(room, 'stereo', False)),
             })
             request.write(('data: ' + payload + '\n\n').encode('utf-8'))
 

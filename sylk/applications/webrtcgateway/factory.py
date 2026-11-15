@@ -21,7 +21,7 @@ class VideoroomContainer(object):
         try:
             NotificationCenter().post_notification(
                 name, sender=None,
-                data=NotificationData(uri=room.uri, janus_room_id=room.id),
+                data=NotificationData(uri=room.uri, janus_room_id=room.id, stereo=bool(getattr(room, 'stereo', False))),
             )
         except Exception:
             log.exception('failed to post %s notification', name)

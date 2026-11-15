@@ -512,13 +512,30 @@ class PublisherFeedContainer(object):
         return item in self._id_map or item in self._publishers
 
 
+_SDP_OPUS_RTPMAP = re.compile(r'^a=rtpmap:(\d+)\s+opus/', re.IGNORECASE | re.MULTILINE)
+
+
+def _sdp_wants_stereo(sdp):
+    """Whether an SDP (text) asks for stereo Opus: stereo=1 in the fmtp of an Opus payload type (RFC 7587)."""
+    for payload_type in _SDP_OPUS_RTPMAP.findall(sdp or ''):
+        fmtp = re.search(r'^a=fmtp:%s ([^\r\n]+)' % re.escape(payload_type), sdp, re.MULTILINE)
+        if fmtp and any(parameter.strip().lower() == 'stereo=1' for parameter in fmtp.group(1).split(';')):
+            return True
+    return False
+
+
 class Videoroom(object):
-    def __init__(self, uri, audio, video):
+    def __init__(self, uri, audio, video, stereo=False):
         self.id = random.getrandbits(32)    # janus needs numeric room names
         self.uri = uri
         self.audio = audio
         self.video = video
         self.config = get_room_config(uri)
+        # Stereo audio for the room's life: stereo = True in its section, or
+        # its creator offers stereo Opus. Janus negotiates stereo per publisher
+        # (its opusstereo); this tells the clients and the audio bridge, which
+        # then joins the SIP conference room in stereo.
+        self.stereo = bool(stereo or getattr(self.config, 'stereo', False))
         self.log = VideoroomLogger(self)
         # SIP routes to the conference focus, resolved once on the first leg
         # (when the room is created) and reused for the whole conference. Every
@@ -3062,7 +3079,9 @@ class ConnectionHandler(object):
         try:
             videoroom = self.protocol.factory.videorooms[request.uri]
         except KeyError:
-            videoroom = Videoroom(request.uri, request.audio, request.video)
+            videoroom = Videoroom(request.uri, request.audio, request.video, stereo=_sdp_wants_stereo(request.sdp))
+            if videoroom.stereo:
+                self.log.info('room {room} has stereo audio'.format(room=request.uri))
             self.protocol.factory.videorooms.add(videoroom)
 
         if not videoroom.allow_uri(request.account):
@@ -4494,7 +4513,7 @@ class ConnectionHandler(object):
         videoroom_session.publisher_id = data.id
         room = videoroom_session.room
         assert event.jsep is not None
-        self.send(sylkrtc.VideoroomSessionAcceptedEvent(session=videoroom_session.id, sdp=event.jsep.sdp, audio=room.audio, video=room.video, duration=room.duration))
+        self.send(sylkrtc.VideoroomSessionAcceptedEvent(session=videoroom_session.id, sdp=event.jsep.sdp, audio=room.audio, video=room.video, duration=room.duration, stereo=room.stereo))
         if videoroom_session.cdr is not None:
             CallRecords().answered(videoroom_session.cdr)
         # send information about existing publishers

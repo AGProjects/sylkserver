@@ -529,6 +529,10 @@ class VideoroomSessionAcceptedEvent(VideoroomSessionStateEvent):
     # to maintain a running counter. Computed locally by the gateway
     # so the number is independent of any clock on the SIP focus side.
     duration = IntegerProperty(optional=True)
+    # The room mixes stereo audio: a client offering stereo Opus (stereo=1)
+    # sends and gets stereo; set up the capture for it (stereo, no echo
+    # canceller). Absent or false: mono.
+    stereo = BooleanProperty(optional=True, default=False)
 
 
 class VideoroomSessionEstablishedEvent(VideoroomSessionStateEvent):

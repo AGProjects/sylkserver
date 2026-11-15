@@ -306,4 +306,9 @@ api_secret = 0745f2f74f34451c89343afcdcae5809
 ; video_disabled = False
 ; invite_participants = test@example.com
 ; persistent = False
+; Stereo audio (Opus stereo) for the room whoever makes it; without it a room
+; is stereo when its creator offers stereo Opus (stereo=1 in its Opus fmtp).
+; Clients learn it from the videoroom accepted event (stereo), the audio
+; bridge from the room-created event, and joins the conference room in stereo
+; stereo = False
 
