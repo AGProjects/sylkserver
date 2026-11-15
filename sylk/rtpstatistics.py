@@ -2,6 +2,7 @@
 """Periodic per-call RTP statistics logging for SylkServer applications"""
 
 import os
+import re
 
 from datetime import datetime
 from time import monotonic
@@ -14,13 +15,16 @@ __all__ = 'RTPStatisticsLogger',
 class RTPStatisticsLogger(object):
     """Appends one line per audio/video stream every `interval` seconds:
 
-    <time> <call-id> <caller> <type> RTT=.. ms, loss=..%, RX/TX=../.. kbps, <local> <-> <remote>
+    <time> <call-id> <caller> <type> RTT=.. ms, loss=..%, RX/TX=../.. kbps, level RX/TX=../.. dB, <local> <-> <remote>
+
+    The level is the audio's in the mixer right then (dBFS, from pjmedia's 0-127 u-law scale: - for silence),
+    RX what comes from the caller, TX what goes to it; on a stereo mixer also per channel, L/R.
     """
 
     def __init__(self, session, caller, logfile, interval=5, log=None):
         self.session = session
         self.call_id = session.call_id
-        self.caller = caller
+        self.caller = re.sub(r'\bsips?:', '', caller)     # sip:user@host[room] -> user@host[room]
         self.logfile = logfile
         self.interval = max(int(interval or 5), 1)
         self.log = log
@@ -72,6 +76,31 @@ class RTPStatisticsLogger(object):
         dt = max(t_now - t_prev, 0.001)
         return (rx_now - rx_prev) * 8 / 1000.0 / dt, (tx_now - tx_prev) * 8 / 1000.0 / dt
 
+    @staticmethod
+    def _db(level):
+        """pjmedia's signal level (0-127, u-law: 8 segments of 6 dB) in dBFS, as text; '-' for silence."""
+        try:
+            level = int(level)
+        except (TypeError, ValueError):
+            return '?'
+        if level <= 0:
+            return '-'
+        return '%d' % round((min(level, 127) / 127.0 - 1.0) * 48)
+
+    def _levels(self, stream):
+        """', level RX/TX=a/b dB' for an audio stream on a mixer (plus ' L/R RX=../.. TX=../..' on a stereo one)."""
+        level = getattr(stream, 'signal_level', None)
+        if level is None or getattr(stream, '_transport', None) is None:
+            return ''
+        tx, rx = level
+        text = ', level RX/TX=%s/%s dB' % (self._db(rx), self._db(tx))
+        if getattr(getattr(stream, 'mixer', None), 'channel_count', 1) == 2:
+            channels = getattr(stream, 'signal_level_channels', None)
+            if channels is not None:
+                (tx_l, tx_r), (rx_l, rx_r) = channels
+                text += ' L/R RX=%s/%s TX=%s/%s' % (self._db(rx_l), self._db(rx_r), self._db(tx_l), self._db(tx_r))
+        return text
+
     def _lines(self, session):
         ts = datetime.now().replace(microsecond=0)
         lines = []
@@ -86,8 +115,12 @@ class RTPStatisticsLogger(object):
             rx_kbps, tx_kbps = self._bandwidth_kbps(stream, stats)
             rx_pkts = stats['rx']['packets']
             loss = 100.0 * stats['rx']['packets_lost'] / rx_pkts if rx_pkts else 0
-            lines.append('%s %s %s %s RTT=%4d ms, loss=%5.1f%%, RX/TX=%4.0f/%4.0f kbps, %s:%s <-> %s:%s\n' % (
-                ts, self.call_id, self.caller, stream.type, stats['rtt']['avg'] / 1000, loss, rx_kbps, tx_kbps,
+            try:
+                levels = self._levels(stream) if stream.type == 'audio' else ''
+            except Exception:
+                levels = ''     # an SDK without the level helpers: the line without them
+            lines.append('%s %s %s %s RTT=%4d ms, loss=%5.1f%%, RX/TX=%4.0f/%4.0f kbps%s, %s:%s <-> %s:%s\n' % (
+                ts, self.call_id, self.caller, stream.type, stats['rtt']['avg'] / 1000, loss, rx_kbps, tx_kbps, levels,
                 stream.local_rtp_address, stream.local_rtp_port, stream.remote_rtp_address, stream.remote_rtp_port))
         for key in list(self._last_bytes):
             if key not in seen:
