@@ -266,6 +266,7 @@ class Room(object):
         self.incoming_message_queue = coros.queue()
         self.message_dispatcher = None
         self.audio_conference = None
+        self.stereo = False     # stereo audio: set at start, from the offer that made the room (sylk.audio.room_modes)
         self.moh_player = None
         self.conference_info_payload = None
         self.conference_info_version = count(1)
@@ -579,8 +580,23 @@ class Room(object):
         # together on one core while different rooms spread across cores. self.uri
         # is the decoded 'user@host' that conference_room_key() reproduces.
         # Falls back to the voice mixer when the pool is disabled.
-        from sylk.audio import mixer_pool, PooledAudioConference, conference_room_key
-        self.audio_mixer = mixer_pool.by_key(conference_room_key(self.uri)) or SIPApplication.voice_audio_mixer
+        # A stereo room (stereo = True in its section, or made by a stereo Opus
+        # offer, see sylk.audio.room_modes) is on the stereo pool instead,
+        # hashed the same way.
+        from sylk.audio import conference_mixer, conference_room_key, new_room_stereo, room_modes, PooledAudioConference
+        key = conference_room_key(self.uri)
+        self.stereo = room_modes.get(key)
+        if self.stereo is None:     # not made by an incoming call: its configuration
+            self.stereo = new_room_stereo(self.uri)
+        self.audio_mixer = conference_mixer(key, self.stereo)
+        if self.audio_mixer is None:
+            if self.stereo:
+                log.warning('Room %s - no stereo mixer (needs python3-sipsimple 5.7): mono audio' % self.name)
+                self.stereo = False
+            self.audio_mixer = SIPApplication.voice_audio_mixer
+        room_modes.set(key, self.stereo)
+        if self.stereo:
+            log.info('Room %s - stereo audio (48 kHz, Opus stereo)' % self.name)
         self.audio_conference = PooledAudioConference(self.audio_mixer)
         self.audio_conference.hold()
         self.moh_player = MoHPlayer(self.audio_conference)
@@ -1890,6 +1906,10 @@ class Room(object):
                 session.reject_proposal()
                 return
             streams = [streams[0] for streams in (audio_streams, chat_streams) if streams]
+            if audio_streams:
+                # audio added later: on the room's mixer, stereo in a stereo room
+                from sylk.audio import conference_room_key, prepare_conference_stream
+                prepare_conference_stream(audio_streams[0], conference_room_key(self.uri), self.stereo)
             timer = reactor.callLater(3, self._accept_proposal, session, streams)
             old_timer = getattr(session, 'proposal_timer', None)
             assert old_timer is None

@@ -165,6 +165,12 @@
 ;
 ; Disable music on hold, can be applied per room overriding the Default Policy
 ; disable_music_on_hold = False
+;
+; Stereo audio (48 kHz, Opus stereo) for the room, whoever makes it. Without
+; it a room is stereo when the call that makes it offers stereo Opus
+; (stereo=1 in its Opus fmtp). Mono participants can join a stereo room (they
+; join mono). Needs python3-sipsimple 5.7 (stereo audio)
+; stereo = False
 
 ; ----------------------------------------------------------------------
 ; Per-room SIP REGISTER at a foreign domain

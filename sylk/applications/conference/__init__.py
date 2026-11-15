@@ -29,6 +29,7 @@ from sylk.applications.conference.logger import log
 from sylk.payloads import conference_info_extensions as _payloads  # noqa: F401 -- registers conference-info+xml extensions on import
 from sylk.applications.conference.registrar import RoomRegistrar
 from sylk.applications.conference.room import Room
+from sylk.audio import conference_room_key, new_room_stereo, offer_wants_stereo, prepare_conference_stream, room_modes
 from sylk.applications.conference.web import ConferenceWeb
 from sylk.bonjour import BonjourService
 from sylk.configuration import ServerConfig, ThorNodeConfig
@@ -298,6 +299,39 @@ class ConferenceApplication(SylkApplication):
     def remove_room(self, uri):
         room_uri = '%s@%s' % (uri.user, uri.host)
         self._rooms.pop(room_uri, None)
+        if not self._pending_room_joins.get(room_uri):
+            room_modes.clear(room_uri)
+
+    def _set_room_audio(self, session, stream, room_uri):
+        """The audio of a participant, before it is accepted. A room that neither exists nor is being joined takes
+        its mode from its conference.ini section (stereo = True) or from this offer: stereo when it asks for stereo
+        Opus (and the SDK has stereo audio), mono otherwise; the mode holds for the room's life. The stream goes on the room's mixer, stereo or mono. A stereo room takes
+        mono participants too: they join mono (the stereo bridge converts them)."""
+        room_uri_str = '%s@%s' % (room_uri.user, room_uri.host)
+        key = conference_room_key(room_uri_str)
+        try:
+            remote_sdp = session._invitation.sdp.proposed_remote
+        except Exception:
+            remote_sdp = None
+        wants_stereo = offer_wants_stereo(remote_sdp)
+        stereo = room_modes.get(key)
+        if stereo is None:
+            stereo = new_room_stereo(room_uri_str, remote_sdp)
+            room_modes.set(key, stereo)
+            if stereo:
+                log.info('Room %s - stereo audio, %s session %s' % (room_uri_str.partition('@')[0], 'as asked by' if wants_stereo else 'by configuration, made by', session.call_id))
+            elif wants_stereo:
+                log.warning('Room %s - session %s asks for stereo: needs python3-sipsimple 5.7 (stereo audio), the room is mono' % (room_uri_str.partition('@')[0], session.call_id))
+        elif stereo and not wants_stereo:
+            log.info('Room %s - session %s joins the stereo room in mono' % (room_uri_str.partition('@')[0], session.call_id))
+        prepare_conference_stream(stream, key, stereo)
+
+    def _release_room_audio(self, room_uri):
+        """A room mode set by a call that never made the room (it failed, or was cancelled before it was accepted):
+        dropped once no room and no other pending call holds it."""
+        room_uri_str = '%s@%s' % (room_uri.user, room_uri.host)
+        if room_uri_str not in self._rooms and not self._pending_room_joins.get(room_uri_str):
+            room_modes.clear(room_uri_str)
 
     # --- per-room call limit ------------------------------------------------
 
@@ -623,6 +657,9 @@ class ConferenceApplication(SylkApplication):
             session.reject(603, 'Maximum conference calls exceeded')
             return
 
+        if audio_stream is not None:
+            self._set_room_audio(session, audio_stream, routing_uri)
+
         NotificationCenter().add_observer(self, sender=session)
         self._track_pending_room_join(session, room_uri_str)
         if max_room_calls:
@@ -895,6 +932,7 @@ class ConferenceApplication(SylkApplication):
         try:
             room = self.get_room(room_uri)
         except RoomNotFoundError:
+            self._release_room_audio(room_uri)
             return
         if session in room.sessions:
             room.remove_session(session)
@@ -910,6 +948,7 @@ class ConferenceApplication(SylkApplication):
         room_uri = getattr(session, '_sylk_conference_target_uri', None) or session.request_uri
         room_uri_str = '%s@%s' % (room_uri.user, room_uri.host)
         log.info('Room %s - session %s from %s failed: %s (%s)' % (room_uri_str.partition('@')[0], session.call_id, session.remote_identity.uri, notification.data.reason, notification.data.failure_reason))
+        self._release_room_audio(room_uri)
 
 
 @implementer(IObserver)

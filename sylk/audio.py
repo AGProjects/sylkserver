@@ -30,7 +30,8 @@ from sipsimple.audio import AudioBridge, AudioConference, AudioDevice, RootAudio
 from sipsimple.core import AudioMixer
 
 __all__ = ('mixer_pool', 'stereo_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference',
-           'offer_wants_stereo', 'room_modes')
+           'offer_wants_stereo', 'room_modes', 'conference_mixer', 'prepare_conference_stream',
+           'new_room_stereo')
 
 
 class MixerPool(object, metaclass=Singleton):
@@ -266,6 +267,31 @@ class RoomModes(object, metaclass=Singleton):
 room_modes = RoomModes()
 
 
+def _room_text(uri):
+    """'user@host' of a room (SIP URI or string), case kept and parameters dropped: the conference.ini section."""
+    if isinstance(uri, (str, bytes)):
+        s = uri.decode() if isinstance(uri, bytes) else uri
+    else:
+        user = uri.user.decode() if isinstance(uri.user, bytes) else (uri.user or '')
+        host = uri.host.decode() if isinstance(uri.host, bytes) else (uri.host or '')
+        s = '%s@%s' % (user, host)
+    return s.split(';', 1)[0].strip()
+
+
+def new_room_stereo(room, remote_sdp=None):
+    """Whether a room about to be made is stereo: its conference.ini section says stereo = True, or the offer that
+    makes it asks for stereo Opus; and the SDK has stereo audio (python3-sipsimple 5.7). room is its SIP URI or
+    'user@host'."""
+    stereo = offer_wants_stereo(remote_sdp)
+    if not stereo:
+        try:
+            from sylk.applications.conference.configuration import get_room_config
+            stereo = bool(getattr(get_room_config(_room_text(room)), 'stereo', False))
+        except Exception:
+            stereo = False
+    return stereo and stereo_pool.by_key(conference_room_key(room)) is not None
+
+
 def conference_mixer(key, stereo):
     """The mixer of a conference room: the stereo pool's for a stereo room (None on an SDK without stereo audio), the
     mono pool's otherwise (None when the pool is disabled: the voice mixer)."""
@@ -281,8 +307,9 @@ def stream_mixer_factory(request_uri, headers=None, remote_sdp=None):
     core each). Conference -> hashed by the room URI (by_key), so every
     participant of a room is born on that room's mixer and mixes together on one
     core, while different rooms spread across cores. A stereo room is on the
-    stereo pool: a room is stereo when the offer that makes it asks for stereo
-    Opus (remote_sdp, see offer_wants_stereo), and its later participants follow
+    stereo pool: a room is stereo when its conference.ini section says stereo =
+    True or the offer that makes it asks for stereo Opus (remote_sdp, see
+    new_room_stereo), and its later participants follow
     the room (room_modes), whatever they offer. With an external IVR the
     Request-URI is already the real room, so this is correct from the start.
     (The built-in select_conference IVR carries the selector URI, not the room,
@@ -300,7 +327,7 @@ def stream_mixer_factory(request_uri, headers=None, remote_sdp=None):
             key = conference_room_key(request_uri)
             stereo = room_modes.get(key)
             if stereo is None:
-                stereo = offer_wants_stereo(remote_sdp)
+                stereo = new_room_stereo(request_uri, remote_sdp)
             return conference_mixer(key, stereo)
     except Exception:
         return None
@@ -338,6 +365,9 @@ def assign_stream_mixer(stream, mixer):
         new_bridge = AudioBridge(mixer)
         new_device = AudioDevice(mixer)
         new_bridge.add(new_device)
+        # No longer on the application's voice mixer: the SDK (5.7) must not
+        # move it back there when it makes the transport (_follow_voice_mixer).
+        stream._default_mixer = False
         stream.mixer = mixer
         stream.bridge = new_bridge
         stream.device = new_device
@@ -349,6 +379,17 @@ def assign_stream_mixer(stream, mixer):
     except Exception:
         # Leave the stream on the default mixer rather than fail the call.
         pass
+
+
+def prepare_conference_stream(stream, key, stereo):
+    """A participant's audio stream, before it starts: on its room's mixer (the room key, stereo or mono) and, in a
+    stereo room, offering stereo Opus (stereo=1; sprop-stereo=1: the call is stereo when the participant asks for it
+    too). A mono participant in a stereo room stays mono: the stereo bridge converts its port."""
+    from sipsimple.application import SIPApplication
+    mixer = conference_mixer(key, stereo) or SIPApplication.voice_audio_mixer
+    assign_stream_mixer(stream, mixer)
+    if stereo and hasattr(stream, 'stereo'):
+        stream.stereo = True
 
 
 class PooledAudioConference(AudioConference):

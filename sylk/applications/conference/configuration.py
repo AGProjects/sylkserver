@@ -400,6 +400,11 @@ class RoomConfig(ConfigSection):
 
     maximum_call_count_per_room = ConferenceConfig.maximum_call_count_per_room
 
+    # Stereo audio (48 kHz, Opus stereo) for this room whoever makes it; a room
+    # without it is stereo only when the call that makes it offers stereo Opus
+    # (stereo=1). Needs python3-sipsimple 5.7 (stereo audio)
+    stereo = False
+
     # SIP REGISTER at a foreign domain. When `registrar_uri` is set on a
     # room section the conference application creates a sipsimple Account
     # for that AOR at startup and registers it perpetually. Inbound calls
