@@ -30,6 +30,8 @@ Wire protocol (JSON-encoded datagrams):
        "room_uri":"…",
        "levels": {"<pid>":{"tx":…,"rx":…,"tx_peak":…,"rx_peak":…}, …},
        "ts": <ms-since-epoch>}
+      In a stereo room each entry also has the same per channel, as
+      [left, right] pairs: "tx_lr", "rx_lr", "tx_peak_lr", "rx_peak_lr".
 
   server → client   ack of subscribe (optional, fires once per subscribe)
       {"type":"subscribed", "room_uri":"…", "ttl":60}

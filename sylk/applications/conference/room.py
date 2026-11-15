@@ -306,6 +306,7 @@ class Room(object):
         self._level_diag_logged_no_streams = False
         self._level_diag_logged_sample_error = False
         self._level_diag_logged_empty_window = False
+        self._level_diag_logged_no_channels = False
         # Per-room random token. Published in the conference-info payload
         # to the sylk-janus-audio-bridge participant and accepted by the
         # admin HTTP API as an alternative to the global auth secret —
@@ -789,6 +790,11 @@ class Room(object):
                 continue
             tx, rx = int(tx_rx[0]), int(tx_rx[1])
             levels[pid] = {'tx': tx, 'rx': rx}
+            # A stereo room: the levels of each channel too (python3-sipsimple
+            # with pjsip patch 64), as [left, right] pairs.
+            channels = self._sample_channel_levels(stream, mixer, slot) if self.stereo else None
+            if channels is not None:
+                levels[pid]['tx_lr'], levels[pid]['rx_lr'] = channels
             streams_sampled += 1
             # Feed both rolling accumulators. They're flushed by
             # different consumers on different cadences but both want
@@ -805,6 +811,17 @@ class Room(object):
                 if rx > acc['rx_peak']:
                     acc['rx_peak'] = rx
                 acc['count'] += 1
+                if channels is not None:
+                    # per channel: sums and peaks, [left, right]
+                    if 'lr' not in acc:
+                        acc['lr'] = {'tx_sum': [0, 0], 'rx_sum': [0, 0], 'tx_peak': [0, 0], 'rx_peak': [0, 0], 'count': 0}
+                    lr = acc['lr']
+                    for direction, values in (('tx', channels[0]), ('rx', channels[1])):
+                        for index in (0, 1):
+                            lr[direction + '_sum'][index] += values[index]
+                            if values[index] > lr[direction + '_peak'][index]:
+                                lr[direction + '_peak'][index] = values[index]
+                    lr['count'] += 1
         self.audio_levels = levels
         # Diagnostics — fire at most once per room.
         if streams_seen > 0 and streams_sampled == 0 and last_sample_error is not None \
@@ -815,12 +832,31 @@ class Room(object):
                         (self.name, streams_seen,
                          type(last_sample_error).__name__, last_sample_error))
 
+    def _sample_channel_levels(self, stream, mixer, slot):
+        """([tx_left, tx_right], [rx_left, rx_right]) of a stream of a stereo room, None when the SDK has no levels per
+        channel (python3-sipsimple without pjsip patch 64: the room's levels stay whole)."""
+        try:
+            channels = getattr(stream, 'signal_level_channels', None)
+            if channels is None or channels == ((0, 0), (0, 0)):
+                if not hasattr(mixer, 'get_signal_level_channels'):
+                    if not self._level_diag_logged_no_channels:
+                        self._level_diag_logged_no_channels = True
+                        log.info('Room %s - stereo room without levels per channel (python3-sipsimple without pjsip patch 64)' % self.name)
+                    return None
+                channels = mixer.get_signal_level_channels(slot)
+            (tx_left, tx_right), (rx_left, rx_right) = channels
+            return [int(tx_left), int(tx_right)], [int(rx_left), int(rx_right)]
+        except Exception:
+            return None
+
     def _emit_level_notification(self):
         """Flush the real-time accumulator and fire a single
         ConferenceRoomAudioLevels notification.
 
         Carries per-participant mean (`tx`, `rx`) and per-window peak
-        (`tx_peak`, `rx_peak`) since the last notification. The peak is
+        (`tx_peak`, `rx_peak`) since the last notification; in a stereo
+        room also the same per channel as [left, right] pairs (`tx_lr`,
+        `rx_lr`, `tx_peak_lr`, `rx_peak_lr`). The peak is
         the meaningful "is this slot speaking right now" signal — the
         mean is washed out by pjmedia's µ-law-averaging-per-frame
         (speech is bursty, and µ-law compresses dynamic range).
@@ -842,6 +878,15 @@ class Room(object):
                 'tx_peak': acc['tx_peak'],
                 'rx_peak': acc['rx_peak'],
             }
+            lr = acc.get('lr')
+            if lr and lr['count'] > 0:
+                # stereo rooms only: the same per channel, [left, right]
+                levels[pid].update({
+                    'tx_lr': [value // lr['count'] for value in lr['tx_sum']],
+                    'rx_lr': [value // lr['count'] for value in lr['rx_sum']],
+                    'tx_peak_lr': list(lr['tx_peak']),
+                    'rx_peak_lr': list(lr['rx_peak']),
+                })
         if not levels:
             return
         try:
