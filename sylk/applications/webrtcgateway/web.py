@@ -326,7 +326,8 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
         conferences = {}
         for uri, room in self._conference_rooms().items():
             entry = conferences.setdefault(self._conference_key(uri), {'uri': self._conference_key(uri)})
-            entry['sip'] = {'participants': len(room.sessions), 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or ''}
+            entry['sip'] = {'participants': len(room.sessions), 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or '',
+                            'stereo': bool(getattr(room, 'stereo', False))}
         for room in list(SylkWebSocketServerFactory.videorooms):
             entry = conferences.setdefault(self._conference_key(room.uri), {'uri': self._conference_key(room.uri)})
             publishers = [session for session in list(room._sessions) if getattr(session, 'type', None) == 'publisher']
@@ -379,7 +380,8 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
                                                                    'muted', 'on_hold', 'media', 'call_id')}
                 participant['rtp'] = rtp_by_call_id.get(entry.get('call_id'), [])
                 participants.append(participant)
-            result['sip'] = {'uri': room.uri, 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or '', 'participants': participants}
+            result['sip'] = {'uri': room.uri, 'started': bool(room.started), 'subject': getattr(room, 'subject', '') or '', 'participants': participants,
+                             'stereo': bool(getattr(room, 'stereo', False))}
         videoroom = next((room for room in list(SylkWebSocketServerFactory.videorooms) if self._conference_key(room.uri) == key), None)
         if videoroom is not None:
             from .handler import _room_video_rule

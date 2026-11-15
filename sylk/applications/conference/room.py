@@ -43,7 +43,7 @@ from sylk.applications.conference.configuration import get_room_config, Conferen
 from sylk.applications.conference.logger import log
 from sylk.applications.conference.radio_ptt import CONTENT_TYPE as RADIO_PTT_CONTENT_TYPE, RadioPTTController
 from sylk.rtpstatistics import RTPStatisticsLogger
-from sylk.payloads.conference_info_extensions import Duration
+from sylk.payloads.conference_info_extensions import Duration, Stereo
 from sylk.bonjour import BonjourService
 from sylk.configuration import ServerConfig, ThorNodeConfig
 from sylk.configuration.datatypes import URL
@@ -378,6 +378,12 @@ class Room(object):
             # the descriptor on conference_description.duration doesn't
             # exist. Skip silently rather than break the whole payload.
             pass
+        if self.stereo:
+            # agp-conf:stereo, on stereo rooms only (mono rooms' payload unchanged)
+            try:
+                self.conference_info_payload.conference_description.stereo = Stereo(True)
+            except Exception:
+                pass
         self.conference_info_payload.version = next(self.conference_info_version)
         user_count = len(self.participants_counter)
         self.conference_info_payload.conference_state = conference.ConferenceState(user_count=user_count, active=True)

@@ -50,7 +50,7 @@ from sipsimple.payloads.conference import (ConferenceDescription,
 
 __all__ = ('AdminEndpointURL', 'AdminEndpointToken',
            'AudioLevelsUdpEndpoint',
-           'MutedFlag', 'ParticipantId', 'UserAgent', 'RadioPTT', 'Duration')
+           'MutedFlag', 'ParticipantId', 'UserAgent', 'RadioPTT', 'Duration', 'Stereo')
 
 
 # --- User extensions -----------------------------------------------------
@@ -212,3 +212,16 @@ class Duration(XMLUnsignedIntElement, ConferenceDescriptionExtension):
 
 
 ConferenceDescription.register_extension('duration', Duration)
+
+
+class Stereo(XMLBooleanElement, ConferenceDescriptionExtension):
+    """The room mixes its audio in stereo (48 kHz, Opus stereo): present
+    (true) on stereo rooms only. A participant offering stereo Opus
+    (stereo=1) gets the room in stereo; one that does not joins mono.
+    Clients read it to set up their capture (stereo, no echo canceller)."""
+    _xml_tag = 'stereo'
+    _xml_namespace = agp_conf_namespace
+    _xml_document = ConferenceDocument
+
+
+ConferenceDescription.register_extension('stereo', Stereo)
