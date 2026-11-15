@@ -1,11 +1,7 @@
 
-import hashlib
 import json
 import os
 import random
-import shutil
-import subprocess
-import tempfile
 import uuid
 
 from application.notification import IObserver, NotificationCenter
@@ -53,11 +49,14 @@ def _make_stereo(streams, session):
         assign_stream_mixer(stream, mixer)
 
 
-AUDIO_EXTENSIONS = ('.wav', '.flac', '.mp3', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.wma', '.aif', '.aiff')
+# Only WAV files are played (pjmedia's WAV player): 16 bit PCM, 48 kHz, stereo
+# for a stereo section, mono otherwise. tools/sylk-convert-to-wav makes them
+# from FLAC, MP3, Ogg, AAC...
+AUDIO_EXTENSIONS = ('.wav',)
 
 
 def _random_file(folder):
-    """An audio file of folder or of its folders, at random (hidden ones left out); None when it has none. Run in a
+    """A WAV file of folder or of its folders, at random (hidden ones left out); None when it has none. Run in a
     thread: a large folder takes a moment."""
     files = []
     for directory, folders, names in os.walk(folder, followlinks=True):
@@ -65,12 +64,6 @@ def _random_file(folder):
         files.extend(os.path.join(directory, name) for name in names
                      if not name.startswith('.') and name.lower().endswith(AUDIO_EXTENSIONS))
     return random.choice(files) if files else None
-
-
-def _gst_quoted(path):
-    """path as a value in a gst-launch pipeline: gst-launch-1.0 joins its arguments into one description and parses it,
-    so a path with spaces (or quotes) has to be quoted the way that parser reads it."""
-    return '"%s"' % path.replace('\\', '\\\\').replace('"', '\\"')
 
 
 def _random_start(filename):
@@ -89,50 +82,25 @@ def _random_start(filename):
     return frame * frame_size, frame / rate
 
 
-_CONVERTED_DIR = os.path.join(tempfile.gettempdir(), 'sylkserver-playback')
-
-
-def _playable_wav(filename, stereo):
-    """filename as a WAV pjmedia plays, made once and kept in _CONVERTED_DIR (made again when the file changes). With
-    ffmpeg, else GStreamer (gst-launch-1.0): 16 bit, 48 kHz, stereo or mono as the section; else, for FLAC, flac -d (the
-    file's own rate and channels: the mixer resamples). Run in a thread: it may take a moment."""
-    stat = os.stat(filename)
-    key = hashlib.sha1(('%s|%s|%s|%s' % (os.path.abspath(filename), stat.st_mtime_ns, stat.st_size, stereo)).encode()).hexdigest()[:16]
-    converted = os.path.join(_CONVERTED_DIR, '%s-%s.wav' % (os.path.splitext(os.path.basename(filename))[0], key))
-    if os.path.exists(converted):
-        return converted
-    channels = '2' if stereo else '1'
-    commands = []
-    if shutil.which('ffmpeg'):
-        commands.append(('ffmpeg', lambda out: [shutil.which('ffmpeg'), '-nostdin', '-loglevel', 'error', '-y', '-i', filename, '-vn',
-                                                '-ac', channels, '-ar', '48000', '-sample_fmt', 's16', out]))
-    if shutil.which('gst-launch-1.0'):
-        commands.append(('GStreamer', lambda out: [shutil.which('gst-launch-1.0'), '-q', 'filesrc', 'location=%s' % _gst_quoted(filename), '!', 'decodebin', '!',
-                                                   'audioconvert', '!', 'audioresample', '!',
-                                                   'audio/x-raw,format=S16LE,rate=48000,channels=%s' % channels, '!',
-                                                   'wavenc', '!', 'filesink', 'location=%s' % _gst_quoted(out)]))
-    if shutil.which('flac') and filename.lower().endswith('.flac'):
-        commands.append(('flac', lambda out: [shutil.which('flac'), '-d', '-s', '-f', '-o', out, filename]))
-    if not commands:
-        raise RuntimeError('no converter: install ffmpeg (or GStreamer, or flac for FLAC files); only WAV files can be played')
-    os.makedirs(_CONVERTED_DIR, exist_ok=True)
-    temporary = converted + '.part.wav'
-    errors = []
-    for name, command in commands:
-        try:
-            subprocess.run(command(temporary), check=True, capture_output=True, timeout=300)
-        except (OSError, subprocess.SubprocessError) as e:
-            stderr = getattr(e, 'stderr', None)
-            errors.append('%s: %s' % (name, (stderr.decode(errors='replace').strip() if stderr else e) or e))
-            continue
-        os.replace(temporary, converted)
-        log.info('Converted %s to %s with %s (%s)' % (filename, converted, name, 'stereo' if stereo else 'mono'))
-        return converted
+def _check_wav(filename, stereo):
+    """Why filename cannot be played as it is, None when it can: a WAV of 16 bit PCM samples (what pjmedia's WAV player
+    takes). A mono file in a stereo section plays (in mono), other rates are resampled by the mixer: noted only."""
+    import wave
     try:
-        os.unlink(temporary)
-    except OSError:
-        pass
-    raise RuntimeError('cannot convert: %s' % '; '.join(errors))
+        with wave.open(filename, 'rb') as wav:
+            channels, width, rate = wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
+    except (OSError, EOFError, wave.Error) as e:
+        return 'not a PCM WAV file (%s): convert it with sylk-convert-to-wav' % e
+    if width != 2:
+        return '%d bit samples, not 16 bit: convert it with sylk-convert-to-wav' % (width * 8)
+    notes = []
+    if stereo and channels == 1:
+        notes.append('mono in a stereo section')
+    if rate != 48000:
+        notes.append('%d Hz, not 48000' % rate)
+    if notes:
+        log.info('%s: %s (sylk-convert-to-wav%s makes it right)' % (filename, ', '.join(notes), ' --stereo' if stereo else ''))
+    return None
 
 
 class PlaybackApplication(SylkApplication):
@@ -336,18 +304,15 @@ class PlaybackHandler(object):
                 return
             log.info('Session %s: %s picked from %s' % (self.session.call_id, os.path.relpath(source, config.file), config.file))
         filename = source
-        if not filename.lower().endswith('.wav'):       # FLAC, MP3, Ogg...: a WAV made once and kept (pjmedia plays WAV)
-            try:
-                filename = block_on(threads.deferToThread(_playable_wav, source, config.stereo))
-            except proc.ProcExit:
-                return
-            except Exception as e:
-                log.warning('Cannot convert %s for session %s: %s' % (source, self.session.call_id, e))
-                self.proc = None
-                if self.session is not None:
-                    self.session.end()
-                    self.session = None
-                return
+        problem = _check_wav(filename, config.stereo) if filename.lower().endswith('.wav') else \
+            'not a WAV file: convert it with sylk-convert-to-wav'
+        if problem is not None:
+            log.warning('Cannot play %s for session %s: %s' % (filename, self.session.call_id, problem))
+            self.proc = None
+            if self.session is not None:
+                self.session.end()
+                self.session = None
+            return
         start_offset, start_time = _random_start(filename) if config.random_index else (0, 0.0)
         if start_offset:
             try:

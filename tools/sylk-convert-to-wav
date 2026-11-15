@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Convert audio files to the WAV files SylkServer's playback plays.
+
+That is 16 bit PCM at 48 kHz, stereo for a stereo section (stereo = True in
+playback.ini), mono otherwise. Give the tool files, folders, or both. A folder
+is walked with its subfolders, leaving hidden ones out. Each file becomes a WAV
+with the same name next to it, or under --output with the same folder layout.
+
+  sylk-convert-to-wav song.flac                    song.wav, channels kept (mono or stereo)
+  sylk-convert-to-wav --stereo /srv/music          every audio file of the folder, in stereo
+  sylk-convert-to-wav --mono -o /srv/moh music/    into /srv/moh, in mono
+  sylk-convert-to-wav --dry-run /srv/music         what would be done
+
+A WAV that is up to date is left alone: right format, newer than its source.
+A WAV source that is already right is skipped. One in the wrong format (another
+rate, 24 bit samples...) is converted again only with --replace, or into
+--output. Converted with ffmpeg, else GStreamer (gst-launch-1.0).
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import wave
+
+from concurrent.futures import ThreadPoolExecutor
+
+AUDIO_EXTENSIONS = ('.wav', '.flac', '.mp3', '.ogg', '.oga', '.opus', '.m4a', '.aac', '.wma', '.aif', '.aiff', '.mp4', '.webm', '.mka')
+RATE = 48000
+
+
+def wav_format(path):
+    """(channels, sample width, rate) of a PCM WAV, None when it is not one."""
+    try:
+        with wave.open(path, 'rb') as wav:
+            return wav.getnchannels(), wav.getsampwidth(), wav.getframerate()
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def is_right(path, channels):
+    """Whether path is a WAV playback plays as it is: 16 bit, 48 kHz, the channels asked (None: 1 or 2)."""
+    fmt = wav_format(path)
+    if fmt is None:
+        return False
+    nchannels, width, rate = fmt
+    return width == 2 and rate == RATE and (nchannels == channels if channels else nchannels in (1, 2))
+
+
+def source_channels(path):
+    """The source's channel count (ffprobe), None when unknown."""
+    fmt = wav_format(path)
+    if fmt is not None:
+        return fmt[0]
+    ffprobe = shutil.which('ffprobe')
+    if ffprobe is None:
+        return None
+    try:
+        result = subprocess.run([ffprobe, '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=channels',
+                                 '-of', 'default=noprint_wrappers=1:nokey=1', path], capture_output=True, text=True, timeout=60)
+        return int(result.stdout.strip().splitlines()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def _gst_quoted(path):
+    """path as a value in a gst-launch pipeline (it joins its arguments into one description and parses it)."""
+    return '"%s"' % path.replace('\\', '\\\\').replace('"', '\\"')
+
+
+def convert(source, target, channels):
+    """source to target (16 bit, 48 kHz, channels; None: the source's, at most 2) with ffmpeg, else GStreamer. Written
+    to a temporary file next to target, then moved in place."""
+    temporary = os.path.join(os.path.dirname(target), '.%s.part.wav' % os.path.basename(target))
+    errors = []
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg:
+        count = channels or min(source_channels(source) or 2, 2)
+        command = [ffmpeg, '-nostdin', '-loglevel', 'error', '-y', '-i', source, '-vn', '-map_metadata', '-1',
+                   '-ac', str(count), '-ar', str(RATE), '-c:a', 'pcm_s16le', '-f', 'wav', temporary]
+        try:
+            subprocess.run(command, check=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            stderr = getattr(e, 'stderr', None)
+            errors.append('ffmpeg: %s' % ((stderr.decode(errors='replace').strip() if stderr else '') or e))
+        else:
+            os.replace(temporary, target)
+            return
+    gst = shutil.which('gst-launch-1.0')
+    if gst:
+        caps = 'audio/x-raw,format=S16LE,rate=%d,channels=%s' % (RATE, channels or '[1,2]')
+        command = [gst, '-q', 'filesrc', 'location=%s' % _gst_quoted(source), '!', 'decodebin', '!', 'audioconvert', '!',
+                   'audioresample', '!', caps, '!', 'wavenc', '!', 'filesink', 'location=%s' % _gst_quoted(temporary)]
+        try:
+            subprocess.run(command, check=True, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            stderr = getattr(e, 'stderr', None)
+            errors.append('GStreamer: %s' % ((stderr.decode(errors='replace').strip() if stderr else '') or e))
+        else:
+            os.replace(temporary, target)
+            return
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass
+    if not ffmpeg and not gst:
+        raise RuntimeError('no converter: install ffmpeg (or GStreamer: gst-launch-1.0 with its base and good plugins)')
+    raise RuntimeError('; '.join(errors))
+
+
+def audio_files(paths):
+    """(source, its root or None) for each audio file given or found in the folders given."""
+    for path in paths:
+        if os.path.isdir(path):
+            for directory, folders, names in os.walk(path, followlinks=True):
+                folders[:] = sorted(name for name in folders if not name.startswith('.'))
+                for name in sorted(names):
+                    if not name.startswith('.') and name.lower().endswith(AUDIO_EXTENSIONS):
+                        yield os.path.join(directory, name), path
+        elif os.path.isfile(path):
+            yield path, None
+        else:
+            print('%s: no such file or folder' % path, file=sys.stderr)
+
+
+def target_of(source, root, output):
+    name = os.path.splitext(os.path.basename(source))[0] + '.wav'
+    if output is None:
+        return os.path.join(os.path.dirname(source), name)
+    relative = os.path.dirname(os.path.relpath(source, root)) if root is not None else ''
+    return os.path.normpath(os.path.join(output, relative, name))
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Convert audio files (or the audio files of folders) to the WAV files '
+                                                 'SylkServer playback plays: 16 bit PCM, 48 kHz, mono or stereo.')
+    parser.add_argument('paths', nargs='+', metavar='FILE_OR_FOLDER')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--stereo', action='store_const', dest='channels', const=2, help='stereo (for stereo = True sections)')
+    group.add_argument('--mono', action='store_const', dest='channels', const=1, help='mono')
+    parser.add_argument('-o', '--output', metavar='FOLDER', help='write the WAV files here (the folders given keep their layout '
+                                                                  'under it), not next to their sources')
+    parser.add_argument('--replace', action='store_true', help='convert a WAV source in the wrong format in place')
+    parser.add_argument('-f', '--force', action='store_true', help='convert again WAV files that are up to date')
+    parser.add_argument('-j', '--jobs', type=int, default=os.cpu_count() or 1, help='conversions at once (default: one per core)')
+    parser.add_argument('-n', '--dry-run', action='store_true', help='show what would be done, do nothing')
+    args = parser.parse_args()
+    channels = args.channels    # None: the source's (mono or stereo), more than 2 down to stereo
+    if not args.dry_run and not shutil.which('ffmpeg') and not shutil.which('gst-launch-1.0'):
+        parser.error('no converter: install ffmpeg (or GStreamer: gst-launch-1.0)')
+
+    jobs, seen = [], set()
+    skipped = 0
+    # Other formats first: a WAV next to a file of the same name (song.flac,
+    # song.wav) is that file's conversion, made from it again when needed.
+    sources = list(audio_files(args.paths))
+    sources.sort(key=lambda item: item[0].lower().endswith('.wav'))
+    for source, root in sources:
+        target = target_of(source, root, args.output)
+        if target in seen:
+            if not source.lower().endswith('.wav'):
+                print('%s: skipped, %s is made from another file of the same name' % (source, target), file=sys.stderr)
+            skipped += 1
+            continue
+        seen.add(target)
+        same = os.path.abspath(source) == os.path.abspath(target)
+        if same:
+            if is_right(source, channels) and not args.force:
+                skipped += 1
+                continue
+            if not args.replace:
+                fmt = wav_format(source)
+                what = '%d channel(s), %d bit, %d Hz' % (fmt[0], fmt[1] * 8, fmt[2]) if fmt else 'not a plain 16 bit PCM WAV'
+                print('%s: %s, left alone (--replace converts it in place, -o elsewhere)' % (source, what), file=sys.stderr)
+                skipped += 1
+                continue
+        elif not args.force and os.path.exists(target) and is_right(target, channels) and os.path.getmtime(target) >= os.path.getmtime(source):
+            skipped += 1
+            continue
+        jobs.append((source, target))
+
+    if args.dry_run:
+        for source, target in jobs:
+            print('%s -> %s' % (source, target))
+        print('%d to convert, %d up to date or skipped' % (len(jobs), skipped))
+        return 0
+
+    def run(job):
+        source, target = job
+        os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+        try:
+            convert(source, target, channels)
+        except Exception as e:
+            return source, target, str(e)
+        return source, target, None
+
+    failed = 0
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for source, target, error in pool.map(run, jobs):
+            if error is None:
+                fmt = wav_format(target)
+                print('%s -> %s (%s)' % (source, target, {1: 'mono', 2: 'stereo'}.get(fmt[0] if fmt else 0, '?')))
+            else:
+                failed += 1
+                print('%s: %s' % (source, error), file=sys.stderr)
+    print('%d converted, %d up to date or skipped, %d failed' % (len(jobs) - failed, skipped, failed))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -42,15 +42,15 @@
 ; [silence@conference.example.com]
 ; timeout = 30
 
-; Files other than WAV (FLAC, MP3, Ogg...) are converted once to a 16 bit
-; 48 kHz WAV (stereo when the section is) with ffmpeg, else GStreamer
-; (gst-launch-1.0), else flac -d for FLAC; kept in <tmp>/sylkserver-playback
-; and made again when the file changes:
+; Only WAV files are played: 16 bit PCM, 48 kHz, stereo for a stereo section
+; (mono otherwise). Make them from FLAC, MP3, Ogg, AAC... with
+; sylk-convert-to-wav (a file or a whole folder, --stereo for stereo):
+;   sylk-convert-to-wav --stereo /srv/music/Test.flac
 ; [music@conference.example.com]
-; file = /srv/music/Test.flac
+; file = /srv/music/Test.wav
 ; stereo = True
 
-; directory: each call plays one of its audio files (or of its folders'),
+; directory: each call plays one of its WAV files (or of its folders'),
 ; picked at random; random_index still applies to it:
 ; [radio@conference.example.com]
 ; directory = /srv/music/
