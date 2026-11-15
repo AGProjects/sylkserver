@@ -29,7 +29,7 @@ from application.python.types import Singleton
 from sipsimple.audio import AudioBridge, AudioConference, AudioDevice, RootAudioBridge
 from sipsimple.core import AudioMixer
 
-__all__ = ('mixer_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference')
+__all__ = ('mixer_pool', 'stereo_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference')
 
 
 class MixerPool(object, metaclass=Singleton):
@@ -87,8 +87,7 @@ class MixerPool(object, metaclass=Singleton):
         the room's AudioConference) land on the same mixer."""
         if not self.mixers:
             return None
-        digest = hashlib.md5(str(key).encode('utf-8')).hexdigest()
-        return self.mixers[int(digest, 16) % len(self.mixers)]
+        return self.mixers[_key_index(key, len(self.mixers))]
 
     def load_summary(self):
         """Per-mixer live load as 'used_slot_count' (the number of pjmedia ports
@@ -105,6 +104,78 @@ class MixerPool(object, metaclass=Singleton):
 
 
 mixer_pool = MixerPool()
+
+
+def _key_index(key, size):
+    """The index of a key (a room) in a pool of size mixers: the same for the mono and the stereo pool."""
+    return int(hashlib.md5(str(key).encode('utf-8')).hexdigest(), 16) % size
+
+
+class StereoMixerPool(object, metaclass=Singleton):
+    """The stereo mixers: 48 kHz, 2 channels, no echo canceller, for stereo calls (playback sections with stereo =
+    True) and stereo conference rooms. As many as the mono pool, each made on first use (a mixer is a clock thread:
+    none runs while no stereo call or room needs it). Empty with an SDK without stereo audio (python3-sipsimple 5.7:
+    AudioMixer channel_count): pick() and by_key() then give None and the call stays mono."""
+
+    sample_rate = 48000
+
+    def __init__(self):
+        self.mixers = [None]
+        self._roots = [None]      # keep RootAudioBridge + AudioDevice refs alive
+        self._rr = 0
+        self._lock = Lock()
+        self.supported = True
+
+    def build(self, size):
+        """As many (future) mixers as the mono pool. Once, at startup, after mixer_pool.build()."""
+        size = max(1, size)
+        with self._lock:
+            self.mixers = [None] * size
+            self._roots = [None] * size
+
+    @property
+    def size(self):
+        return len(self.mixers)
+
+    def _get(self, index):
+        with self._lock:
+            mixer = self.mixers[index]
+            if mixer is None and self.supported:
+                try:
+                    mixer = AudioMixer(None, None, self.sample_rate, 0, 9999, channel_count=2)
+                except TypeError:
+                    self.supported = False
+                    return None
+                device = AudioDevice(mixer)
+                bridge = RootAudioBridge(mixer)
+                bridge.add(device)
+                self.mixers[index] = mixer
+                self._roots[index] = (bridge, device)
+            return mixer
+
+    def pick(self):
+        """Round-robin selection for independent calls (playback)."""
+        with self._lock:
+            index = self._rr % len(self.mixers)
+            self._rr += 1
+        return self._get(index)
+
+    def by_key(self, key):
+        """Stable hash selection: a stereo room and all its participants on one mixer."""
+        return self._get(_key_index(key, len(self.mixers)))
+
+    def load_summary(self):
+        """Per-mixer used slots, '-' for a mixer not made yet."""
+        counts = []
+        for m in list(self.mixers):
+            try:
+                counts.append(str(m.used_slot_count) if m is not None else '-')
+            except Exception:
+                counts.append('0')
+        return ','.join(counts)
+
+
+stereo_pool = StereoMixerPool()
 
 
 def _resolve_application_name(request_uri, headers):
@@ -230,22 +301,7 @@ class PooledAudioConference(AudioConference):
         self.bridge.add(self.device)
 
 
-_stereo_mixer = None
-_stereo_roots = None
-
-
 def stereo_mixer():
-    """The stereo mixer (48 kHz, 2 channels, no echo canceller): for stereo calls, e.g. playback sections with
-    stereo = True. Made on first use; one for the process. None with an SDK without stereo audio (python3-sipsimple
-    5.7: AudioMixer channel_count): the call stays mono."""
-    global _stereo_mixer, _stereo_roots
-    if _stereo_mixer is None:
-        try:
-            mixer = AudioMixer(None, None, 48000, 0, 9999, channel_count=2)
-        except TypeError:
-            return None
-        device = AudioDevice(mixer)
-        bridge = RootAudioBridge(mixer)
-        bridge.add(device)
-        _stereo_mixer, _stereo_roots = mixer, (bridge, device)
-    return _stereo_mixer
+    """A stereo mixer for an independent stereo call (playback), round-robin across the stereo pool. None with an SDK
+    without stereo audio: the call stays mono."""
+    return stereo_pool.pick()

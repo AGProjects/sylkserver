@@ -186,16 +186,17 @@ class SylkServer(SIPApplication):
         # mixers[0]; any extra mixers each run their own pjmedia clock thread,
         # so media (mixing + codec) spreads across CPU cores. Applications pick
         # a mixer per call/room and redirect streams onto it before accept.
-        from sylk.audio import mixer_pool, stream_mixer_factory
+        from sylk.audio import mixer_pool, stereo_pool, stream_mixer_factory
         from sylk.configuration import RTPConfig
         from sipsimple.streams.rtp import RTPStream
         mixer_pool.prime(voice_mixer)
         mixer_pool.build(RTPConfig.mixer_pool_size, settings.audio.sample_rate)
+        stereo_pool.build(mixer_pool.size)      # its mixers are made on first use
         # Streams are born on the right mixer via this factory (consulted in
         # Session.init_incoming) -- no post-creation bridge moves.
         RTPStream.mixer_factory = staticmethod(stream_mixer_factory)
-        log.info('Audio mixer pool: %d mixer(s) at %d Hz; stream mixer factory %s' %
-                 (mixer_pool.size, settings.audio.sample_rate,
+        log.info('Audio mixer pool: %d mixer(s) at %d Hz, %d stereo mixer(s) at %d Hz on demand; stream mixer factory %s' %
+                 (mixer_pool.size, settings.audio.sample_rate, stereo_pool.size, stereo_pool.sample_rate,
                   'ENABLED' if RTPStream.mixer_factory is not None else 'DISABLED'))
 
         # initialize video objects
