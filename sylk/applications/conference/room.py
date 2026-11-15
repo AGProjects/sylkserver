@@ -43,7 +43,7 @@ from sylk.applications.conference.configuration import get_room_config, Conferen
 from sylk.applications.conference.logger import log
 from sylk.applications.conference.radio_ptt import CONTENT_TYPE as RADIO_PTT_CONTENT_TYPE, RadioPTTController
 from sylk.rtpstatistics import RTPStatisticsLogger
-from sylk.payloads.conference_info_extensions import Duration, Stereo
+from sylk.payloads.conference_info_extensions import AudioStereo, Duration, Stereo
 from sylk.bonjour import BonjourService
 from sylk.configuration import ServerConfig, ThorNodeConfig
 from sylk.configuration.datatypes import URL
@@ -480,6 +480,13 @@ class Room(object):
                         # Older sipsimple without the Endpoint extension —
                         # don't break the rest of the NOTIFY payload.
                         pass
+                    # agp-conf:audio_stereo: this participant joined the
+                    # stereo room in stereo (absent when mono)
+                    if self.stereo and getattr(audio_stream, 'stereo_active', False):
+                        try:
+                            endpoint.audio_stereo = AudioStereo(True)
+                        except Exception:
+                            pass
             # Publish the SIP User-Agent on every non-bridge endpoint so
             # subscribers — notably the webrtcgateway admin UI — can show
             # which client each SIP caller is running. The bridge is plumbing

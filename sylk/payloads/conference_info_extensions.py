@@ -50,7 +50,7 @@ from sipsimple.payloads.conference import (ConferenceDescription,
 
 __all__ = ('AdminEndpointURL', 'AdminEndpointToken',
            'AudioLevelsUdpEndpoint',
-           'MutedFlag', 'ParticipantId', 'UserAgent', 'RadioPTT', 'Duration', 'Stereo')
+           'MutedFlag', 'AudioStereo', 'ParticipantId', 'UserAgent', 'RadioPTT', 'Duration', 'Stereo')
 
 
 # --- User extensions -----------------------------------------------------
@@ -121,6 +121,20 @@ class MutedFlag(XMLBooleanElement, EndpointExtension):
 
 
 Endpoint.register_extension('muted', MutedFlag)
+
+
+class AudioStereo(XMLBooleanElement, EndpointExtension):
+    """The participant's audio is in stereo: a stereo room (agp-conf:stereo)
+    and the participant asking for stereo Opus (stereo=1), so the call
+    carries stereo both ways. Present (true) on such endpoints only; a
+    participant that joined a stereo room in mono has none. Named
+    audio_stereo, not stereo: <agp-conf:stereo> is the room's."""
+    _xml_tag = 'audio_stereo'
+    _xml_namespace = agp_conf_namespace
+    _xml_document = ConferenceDocument
+
+
+Endpoint.register_extension('audio_stereo', AudioStereo)
 
 
 class ParticipantId(XMLStringElement, EndpointExtension):
