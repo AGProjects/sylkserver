@@ -429,7 +429,7 @@ class Session(object):
         from sipsimple.streams.rtp import RTPStream, stream_creation_context
         _mixer_factory = RTPStream.mixer_factory
         try:
-            stream_creation_context.mixer = _mixer_factory(invitation.request_uri, getattr(data, 'headers', None)) if _mixer_factory is not None else None
+            stream_creation_context.mixer = _mixer_factory(invitation.request_uri, getattr(data, 'headers', None), remote_sdp) if _mixer_factory is not None else None
         except Exception:
             stream_creation_context.mixer = None
         for index, media_stream in enumerate(remote_sdp.media):

@@ -29,7 +29,8 @@ from application.python.types import Singleton
 from sipsimple.audio import AudioBridge, AudioConference, AudioDevice, RootAudioBridge
 from sipsimple.core import AudioMixer
 
-__all__ = ('mixer_pool', 'stereo_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference')
+__all__ = ('mixer_pool', 'stereo_pool', 'assign_stream_mixer', 'stereo_mixer', 'PooledAudioConference',
+           'offer_wants_stereo', 'room_modes')
 
 
 class MixerPool(object, metaclass=Singleton):
@@ -216,27 +217,91 @@ def conference_room_key(uri):
     return s.split(';', 1)[0].strip().lower()
 
 
-def stream_mixer_factory(request_uri, headers=None):
+def _bytes(value):
+    return value if isinstance(value, bytes) else (value or '').encode()
+
+
+def offer_wants_stereo(remote_sdp):
+    """Whether an offer (SDPSession) asks for stereo Opus: an audio line in use with stereo=1 in the fmtp of an Opus
+    payload type (RFC 7587). The signal that makes a new conference room stereo."""
+    if remote_sdp is None:
+        return False
+    for media in remote_sdp.media:
+        if _bytes(media.media) != b'audio' or media.port == 0:
+            continue
+        payload_types = set()
+        for attribute in media.attributes:
+            if _bytes(attribute.name) == b'rtpmap':
+                payload_type, _, encoding = _bytes(attribute.value).partition(b' ')
+                if encoding.strip().lower().startswith(b'opus/'):
+                    payload_types.add(payload_type.strip())
+        for attribute in media.attributes:
+            value = _bytes(attribute.value)
+            if _bytes(attribute.name) == b'fmtp' and value.split(b' ', 1)[0] in payload_types:
+                if any(parameter.strip().lower() == b'stereo=1' for parameter in value.partition(b' ')[2].split(b';')):
+                    return True
+    return False
+
+
+class RoomModes(object, metaclass=Singleton):
+    """The audio mode of each live conference room, by conference_room_key(): True stereo, False mono. Set by the
+    conference application when it makes a room (from the creator's offer), cleared when the room goes; read by the
+    stream mixer factory, so a room's participants are born on its mixer, stereo or mono. A key not here is a room
+    that does not exist yet: the offer that makes it decides."""
+
+    def __init__(self):
+        self._modes = {}
+
+    def set(self, key, stereo):
+        self._modes[conference_room_key(key)] = bool(stereo)
+
+    def clear(self, key):
+        self._modes.pop(conference_room_key(key), None)
+
+    def get(self, key):
+        """True (stereo), False (mono) or None (no such room)."""
+        return self._modes.get(conference_room_key(key))
+
+
+room_modes = RoomModes()
+
+
+def conference_mixer(key, stereo):
+    """The mixer of a conference room: the stereo pool's for a stereo room (None on an SDK without stereo audio), the
+    mono pool's otherwise (None when the pool is disabled: the voice mixer)."""
+    if stereo:
+        return stereo_pool.by_key(key)
+    return mixer_pool.by_key(key) if mixer_pool.size > 1 else None
+
+
+def stream_mixer_factory(request_uri, headers=None, remote_sdp=None):
     """RTPStream.mixer_factory: pick the mixer a call's audio is born on.
 
     Playback and echo are independent calls -> round-robin across the pool (one
     core each). Conference -> hashed by the room URI (by_key), so every
     participant of a room is born on that room's mixer and mixes together on one
-    core, while different rooms spread across cores. With an external IVR the
+    core, while different rooms spread across cores. A stereo room is on the
+    stereo pool: a room is stereo when the offer that makes it asks for stereo
+    Opus (remote_sdp, see offer_wants_stereo), and its later participants follow
+    the room (room_modes), whatever they offer. With an external IVR the
     Request-URI is already the real room, so this is correct from the start.
     (The built-in select_conference IVR carries the selector URI, not the room,
     so those legs land on the wrong mixer for now and are guarded in the welcome
     handler -- to be solved later.) Everything else stays on the voice mixer.
-    No-op when the pool is disabled; never raises (falls back to voice mixer).
+    Never raises (falls back to voice mixer).
     """
-    if mixer_pool.size <= 1 or request_uri is None:
+    if request_uri is None:
         return None
     try:
         app = _resolve_application_name(request_uri, headers)
         if app in ('playback', 'echo'):
-            return mixer_pool.pick()
+            return mixer_pool.pick() if mixer_pool.size > 1 else None
         if app == 'conference':
-            return mixer_pool.by_key(conference_room_key(request_uri))
+            key = conference_room_key(request_uri)
+            stereo = room_modes.get(key)
+            if stereo is None:
+                stereo = offer_wants_stereo(remote_sdp)
+            return conference_mixer(key, stereo)
     except Exception:
         return None
     return None
