@@ -317,6 +317,7 @@ class SIPSessionInfo(object):
         self.slow_download = False
         self.slow_upload = False
         self.call_link = None          # dict(account, id, name, display_name) when calling a temporary call link
+        self.local_offer = None        # the client's last offer (session-create, its re-INVITE): answers to it are completed against it, see _complete_answer
         self.cdr = None                # type: Optional[CallLeg]  # its call detail record, see cdr.py
         self._message_queue = deque()
 
@@ -1217,6 +1218,59 @@ def _sdp_video(sdp):
         fmtp = re.search(r'^a=fmtp:%s ([^\r\n]+)' % re.escape(pt), section, re.M)
         codecs.append('%s (PT %s, %s)' % (name, pt, fmtp.group(1).strip()) if fmtp else '%s (PT %s)' % (name, pt))
     return direction.group(1) if direction else 'sendrecv', codecs
+
+
+def _sdp_sections(sdp):
+    """(session part, [m-line sections, each from its m= line])."""
+    starts = [match.start() for match in re.finditer(r'^m=', sdp, re.M)]
+    if not starts:
+        return sdp, []
+    return sdp[:starts[0]], [sdp[start:end] for start, end in zip(starts, starts[1:] + [len(sdp)])]
+
+
+def _sdp_mid(section):
+    match = re.search(r'^a=mid:([^\r\n]+)', section, re.M)
+    return match.group(1).strip() if match else None
+
+
+def _complete_answer(offer, answer):
+    """The answer with an m-line for every one of the offer, in its order. A SIP far end that does not take a medium
+    may leave its m-line out of the answer (playback answers an audio+video offer with audio only), Janus passes that
+    on, and an answer without every offered m-line is invalid (RFC 3264 6): browsers and GStreamer's webrtcbin
+    refuse it, ICE never starts and Janus hangs up. Missing ones are added as rejected (port 0), matched by a=mid;
+    the answer as it is when it already matches or has no mids."""
+    if not offer or not answer:
+        return answer
+    offer_head, offered = _sdp_sections(offer)
+    head, sections = _sdp_sections(answer)
+    by_mid = {_sdp_mid(section): section for section in sections}
+    if None in by_mid or [_sdp_mid(section) for section in sections] == [_sdp_mid(section) for section in offered]:
+        return answer
+    newline = '\r\n' if '\r\n' in answer else '\n'
+    # webrtcbin wants ICE credentials (and DTLS ones) on every m-line, a rejected one too: those of the answer's
+    shared = []
+    for attribute in ('ice-ufrag', 'ice-pwd', 'setup', 'fingerprint'):
+        if re.search(r'^a=%s:' % attribute, head, re.M):
+            continue
+        for section in sections:
+            match = re.search(r'^a=%s:[^\r\n]+' % attribute, section, re.M)
+            if match:
+                shared.append(match.group(0))
+                break
+    completed = []
+    for section in offered:
+        mid = _sdp_mid(section)
+        if mid in by_mid:
+            completed.append(by_mid[mid])
+            continue
+        media, proto, payloads = re.match(r'm=(\w+) \d+ ([^ \r\n]+) ?([^\r\n]*)', section).groups()
+        lines = ['m={} 0 {} {}'.format(media, proto, (payloads.split() or ['0'])[0]), 'c=IN IP4 0.0.0.0', 'a=inactive'] + shared
+        if mid is not None:
+            lines.append('a=mid:{}'.format(mid))
+        completed.append(newline.join(lines) + newline)
+    if not head.endswith(newline):
+        head += newline
+    return head + ''.join(section if section.endswith(newline) else section + newline for section in completed)
 
 
 def _video_text(sdp):
@@ -2869,6 +2923,7 @@ class ConnectionHandler(object):
         elif is_anonymous(account_info.id) and block_on(CallPolicies().rejects_anonymous(_aor_text(request.uri))):
             self.log.info('outgoing session {} from {} to {} refused: anonymous calls are not accepted'.format(request.session, account_info.id, _aor_text(request.uri)))
             raise APIError('Anonymous calls are not accepted')
+        session_info.local_offer = request.sdp
         session_info.backend = account_info.sip_backend.backend.create_outgoing_session(account_info, session_info, target, request.sdp, extra_headers)
         session_info.init_outgoing(account_info, request.uri)
         session_info.update_media(request.sdp)
@@ -2971,6 +3026,8 @@ class ConnectionHandler(object):
             raise
         if jsep_type == 'answer':
             session_info.update_media(request.sdp)  # local answer = what got negotiated
+        else:
+            session_info.local_offer = request.sdp
 
         self.log.info('{direction} session {id} sent {jsep} update'.format(
             direction=session_info.direction, id=session_info.id, jsep=jsep_type))
@@ -4005,7 +4062,17 @@ class ConnectionHandler(object):
     def sip_session_ringing(self, session_info):
         self.send(sylkrtc.RingingEvent(session=session_info.id))
 
+    def _answer_for_client(self, session_info, sdp):
+        """A far end's answer to the client's offer, completed with the m-lines it left out (see _complete_answer)."""
+        if sdp is None or session_info.local_offer is None or session_info.state == 'remote-updating':
+            return sdp      # (remote-updating: not an answer to the client's offer)
+        completed = _complete_answer(session_info.local_offer, sdp)
+        if completed != sdp:
+            self.log.info('{session.direction} session {session.id}: the answer leaves out media of the offer, added as rejected'.format(session=session_info))
+        return completed
+
     def sip_session_early_media(self, session_info, sdp, call_id=None):
+        sdp = self._answer_for_client(session_info, sdp)
         session_info.state = 'early_media'
         session_info.call_id = session_info.call_id or call_id
         self._cdr_save(session_info)
@@ -4016,6 +4083,7 @@ class ConnectionHandler(object):
     def sip_session_accepted(self, session_info, sdp=None, call_id=None, headers=None):
         if session_info.call_link is not None:
             headers = None
+        sdp = self._answer_for_client(session_info, sdp)
         # sdp is the remote answer (outgoing sessions) or the remote answer to
         # a local re-INVITE (local-updating), already converted to WebRTC.
         if session_info.state in ('local-updating', 'remote-updating'):
