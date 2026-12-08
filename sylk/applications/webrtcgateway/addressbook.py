@@ -34,6 +34,20 @@ class AddressbookUpdateError(Exception):
 agent = Agent(reactor)
 
 
+def _unreachable_reason(e):
+    """Human readable reason why the XCAP server could not be reached."""
+    from twisted.internet import error
+    if isinstance(e, error.ConnectionRefusedError):
+        return 'connection refused'
+    if isinstance(e, error.DNSLookupError):
+        return 'name lookup failed'
+    if isinstance(e, (error.TimeoutError, error.TCPTimedOutError)):
+        return 'connection timed out'
+    if isinstance(e, error.NoRouteError):
+        return 'no route to host'
+    return str(e) or e.__class__.__name__
+
+
 def _make_headers(account):
     # Use the original device's user agent (captured from the client's
     # account add request) so the XCAP server logs show who really made
@@ -261,8 +275,9 @@ def _send_update_addressbook(account, request, destination):
     except Exception as e:
         # Transport-level failure (XCAP unreachable, DNS, connection reset) —
         # the write never landed, so it is safe and worthwhile to retry.
-        addressbook_log.warning("Error updating addressbook to %s: %s", destination, e)
-        raise AddressbookUpdateError(str(e), retryable=True)
+        reason = _unreachable_reason(e)
+        addressbook_log.warning("Error updating addressbook to %s: %s", destination, reason)
+        raise AddressbookUpdateError(f"XCAP server {destination} is unreachable: {reason}", retryable=True)
 
     if resp.code not in (200, 204):
         body = yield readBody(resp)
@@ -277,7 +292,7 @@ def _send_update_addressbook(account, request, destination):
             detail = body_text
         # 5xx / 408 / 429 are transient; 4xx is a permanent rejection (bad data).
         retryable = resp.code >= 500 or resp.code in (408, 429)
-        raise AddressbookUpdateError(f"Non-200 response: {resp.code}, {detail}", retryable=retryable)
+        raise AddressbookUpdateError(f"XCAP server rejected the {request.action} with {resp.code}: {detail}", retryable=retryable)
 
     if resp.code == 204 and routes.method == 'DELETE':
         return xcap.XCAPMapper.from_payload(payload, request.type)
@@ -316,7 +331,7 @@ def _send_fetch_addressbook(account, destination, raise_on_error=False):
     except defer.CancelledError:
         raise
     except Exception as e:
-        addressbook_log.warning("Error fetching addressbook for account %s from %s: %s", account.id, url, e)
+        addressbook_log.warning("Error fetching addressbook for account %s from %s: %s", account.id, url, _unreachable_reason(e))
         if raise_on_error:
             raise
         return xcap.AddressBook(contacts=[], groups=[], policies=[])
