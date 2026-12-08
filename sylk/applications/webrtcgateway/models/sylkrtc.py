@@ -888,18 +888,29 @@ class AccountUpdateAddressBookRequest(AccountRequestBase):
     type = LimitedChoiceProperty(["contact", "group", "policy"])
     data = AbstractObjectProperty()
 
+    # Placeholders for the mandatory properties of each model, used on delete
+    _DELETE_DEFAULTS = {
+        "contact": lambda: {"name": "", "uris": [],
+                            "dialog": {"policy": "default", "subscribe": False},
+                            "presence": {"policy": "default", "subscribe": False}},
+        "group": lambda: {"name": "", "contacts": []},
+        "policy": lambda: {"name": "", "uri": "",
+                           "dialog": {"policy": "default", "subscribe": False},
+                           "presence": {"policy": "default", "subscribe": False}},
+    }
+
     def __init__(self, **kwargs):
         data = kwargs.get("data")
-        # A contact or group DELETE only needs the id — the name is irrelevant
-        # when removing a row. Clients legitimately send {id} alone (e.g. dedup
-        # cleanup, duplicate-group fold), but the required-name Contact/Group
-        # models would reject that with "Mandatory property 'name'". For a
-        # delete, inject an empty name so an id-only payload validates and routes
-        # purely by id.
-        if (kwargs.get("action") == "delete" and kwargs.get("type") in ("contact", "group")
-                and isinstance(data, dict) and not data.get("name")):
-            data = dict(data)
-            data["name"] = ""
+        # A DELETE only needs the id, the rest of the object is irrelevant
+        # when removing it. Clients legitimately send {id} alone (dedup
+        # cleanup, duplicate-group fold, an entry the client only knows from
+        # its cache), but the Contact/Group/Policy models would reject that
+        # with "Mandatory property 'name'" (or 'uris', ...). For a delete,
+        # fill the missing mandatory properties with placeholders so an
+        # id-only payload validates and routes purely by id.
+        defaults = self._DELETE_DEFAULTS.get(kwargs.get("type"))
+        if kwargs.get("action") == "delete" and defaults is not None and isinstance(data, dict):
+            data = {**defaults(), **{k: v for k, v in data.items() if v is not None}}
         kwargs["data"] = XCAPMapper.from_payload(data, kwargs["type"])
         super().__init__(**kwargs)
 
