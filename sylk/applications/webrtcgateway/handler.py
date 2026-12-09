@@ -5102,6 +5102,7 @@ class VideoroomChatHandler(object):
         self.chat_stream = MediaStreamRegistry.ChatStream()
         notification_center.add_observer(self, sender=self.sip_session)
         notification_center.add_observer(self, sender=self.chat_stream)
+        self._route = route
         self.room.log.debug('chat {} starting at {}'.format(to_uri, route))
         # Advertise this connection's stable instance-id in the chat
         # session's Contact header (+sip.instance, RFC 5626). The conference
@@ -5240,13 +5241,60 @@ class VideoroomChatHandler(object):
         self.room.log.debug('chat session for {} ended'.format(self.account.id))
         notification.center.post_notification('ChatSessionDidEnd', sender=self, data=notification.data)
 
+    def _chat_failure_details(self, data):
+        """Where the chat leg failed: SIP route, failing stage, MSRP transport, setup roles and both MSRP endpoints."""
+        details = []
+        route = getattr(self, '_route', None)
+        if route is not None:
+            details.append('sip_route={}:{};transport={}'.format(route.address, route.port, route.transport))
+        if getattr(data, 'code', None):
+            details.append('sip_code={} {}'.format(data.code, data.reason))
+        if getattr(data, 'originator', None):
+            details.append('originator={}'.format(data.originator))
+        stream = self.chat_stream
+        if stream is None:
+            return ' '.join(details)
+        try:
+            connector = getattr(stream, 'msrp_connector', None)
+            details.append('msrp_transport={}'.format(getattr(stream, 'transport', None)))
+            if connector is not None:
+                details.append('msrp_local_mode={}'.format(type(connector).__name__))
+            details.append('msrp_local_setup={}'.format(getattr(stream, 'local_role', None)))
+            local_uri = stream.local_uri
+            if local_uri is not None:
+                details.append('msrp_local={}:{}'.format(local_uri.host, local_uri.port))
+            local_media = getattr(stream, 'local_media', None)
+            if local_media is not None:
+                path = local_media.attributes.getfirst(b'path')
+                details.append('local_sdp_path={}'.format(path.decode() if path else None))
+            remote_media = getattr(stream, 'remote_media', None)
+            if remote_media is None:
+                details.append('remote_sdp=none (failed before the answer was processed)')
+            else:
+                connection = remote_media.connection
+                details.append('remote_sdp_c={}'.format(connection.address.decode() if connection is not None else None))
+                details.append('remote_sdp_m={} {}'.format(remote_media.port, remote_media.transport.decode()))
+                details.append('remote_setup={}'.format(remote_media.attributes.getfirst(b'setup', b'(none)').decode()))
+                path = remote_media.attributes.getfirst(b'path')
+                details.append('remote_sdp_path={}'.format(path.decode() if path else None))
+                if path:
+                    first_hop = path.decode().split()[0]
+                    if connector is None or type(connector).__name__ != 'DirectAcceptor':
+                        details.append('connect_target={}'.format(first_hop))
+                    else:
+                        details.append('waited_for_connection_from={}'.format(first_hop))
+        except Exception as e:
+            details.append('(details incomplete: {})'.format(e))
+        return ' '.join(details)
+
     def _NH_SIPSessionDidFail(self, notification):
+        failure_details = self._chat_failure_details(notification.data)
         notification.center.remove_observer(self, sender=self.sip_session)
         notification.center.remove_observer(self, sender=self.chat_stream)
         self.sip_session = None
         self.chat_stream = None
         self.end()
-        self.room.log.error('chat session for {} failed: {}'.format(self.account.id, notification.data.failure_reason))
+        self.room.log.error('chat session for {} failed: {} [{}]'.format(self.account.id, notification.data.failure_reason, failure_details))
         notification.center.post_notification('ChatSessionDidFail', sender=self, data=notification.data)
 
     # noinspection PyUnusedLocal
