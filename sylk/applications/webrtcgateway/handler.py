@@ -49,7 +49,7 @@ from sylk.configuration import SIPConfig, ThorNodeConfig
 from sylk.session import Session
 
 from . import call_links
-from .call_policy import CallPolicies, is_anonymous
+from .call_policy import CallPolicies, is_anonymous, is_guest
 from . import push
 from .addressbook import get_addressbook, update_addressbook
 from .contact_avatars import apply_contact_avatar, attach_avatars, remove_contact_avatar
@@ -3141,7 +3141,16 @@ class ConnectionHandler(object):
                 self.log.info('room {room} has stereo audio'.format(room=request.uri))
             self.protocol.factory.videorooms.add(videoroom)
 
-        if not videoroom.allow_uri(request.account):
+        # request.account is whatever the client typed in account-add; it is
+        # only an identity once a REGISTER succeeded. Guests (<id>@guest.<host>)
+        # are unauthenticated by design and can only match guest.* entries;
+        # any other unauthenticated account is checked as anonymous, so a
+        # room restricted to some URIs or domains does not let it in.
+        if account_info.auth_state or is_guest(account_info.id):
+            acl_identity = request.account
+        else:
+            acl_identity = 'anonymous@anonymous.invalid'
+        if not videoroom.allow_uri(acl_identity):
             self._maybe_destroy_videoroom(videoroom)
             raise APIError('is not allowed to join room {request.uri}'.format(request=request))
 
