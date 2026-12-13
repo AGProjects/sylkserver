@@ -294,6 +294,11 @@ class SylkServer(SIPApplication):
             except TypeError:
                 pass
 
+        if MSRPConfig.port:
+            # open the shared [MSRP] port now rather than at the first incoming session, so that
+            # it is reachable (port forwarding, health checks) as soon as the server runs
+            reactor.callFromThread(self._open_shared_msrp_port)
+
         available_audio_codecs_print = list(codec.decode() for codec in self.engine._ua.available_codecs)
         available_video_codecs_print = list(codec.decode() for codec in self.engine._ua.available_video_codecs)
         log.info("Available audio codecs: %s" % ", ".join(available_audio_codecs_print))
@@ -301,6 +306,18 @@ class SylkServer(SIPApplication):
         log.info("Available video codecs: %s" % ", ".join(available_video_codecs_print))
         log.info("Enabled video codecs: %s" % ", ".join(settings.rtp.video_codec_list))
 
+
+    @staticmethod
+    def _open_shared_msrp_port():
+        from msrplib.protocol import URI
+        from sylk.streams import _SharedMSRPPort
+        account = DefaultAccount()
+        use_tls = account.msrp.transport == 'tls'
+        local_uri = URI(host=SIPConfig.local_ip.normalized, port=MSRPConfig.port, use_tls=use_tls, credentials=account.tls_credentials)
+        try:
+            _SharedMSRPPort.get(local_uri)
+        except Exception as e:
+            log.error('Cannot listen on MSRP port %s:%d: %s' % (local_uri.host, MSRPConfig.port, e))
 
     def _NH_SIPApplicationWillEnd(self, notification):
         log.info('Stopping SylkServer...')
