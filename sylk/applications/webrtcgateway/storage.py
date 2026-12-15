@@ -611,6 +611,8 @@ class FileMessageStorage(object):
             else:
                 for idx, message in enumerate(messages):
                     if message['created_at'] == timestamp and message['message_id'] == message_id:
+                        if message['state'] == 'displayed':
+                            break  # final
                         if message['state'] != 'received':
                             message['state'] = state
                         if state == 'delivered':
@@ -973,6 +975,8 @@ class CassandraMessageStorage(object):
             except IndexError:
                 pass
             else:
+                if message.state == 'displayed':
+                    return  # final
                 if message.state != 'received':
                     message.state = state
                 if state == 'delivered':
