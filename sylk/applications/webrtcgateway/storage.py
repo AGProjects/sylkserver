@@ -125,8 +125,15 @@ else:
             PushTokens.__table_name__ = CassandraConfig.push_tokens_table
 
 
+def cassandra_not_connected(e):
+    """Whether e is the error of everything tried before the first connection to Cassandra."""
+    return isinstance(e, CQLEngineException) and not CassandraConnection().connected
+
+
 def cassandra_error(e):
     """One line describing a Cassandra driver error, with the error of every host tried."""
+    if cassandra_not_connected(e):
+        return 'not connected yet'
     if isinstance(e, NoHostAvailable):
         errors = getattr(e, 'errors', None) or {}
         text = 'no Cassandra host available'
@@ -159,6 +166,11 @@ def run_in_cassandra_thread(func=None, deferred=None):
             log.error(text)
             fail(text)
         except Exception as e:
+            if cassandra_not_connected(e):
+                text = 'Cassandra %s failed: not connected yet' % name
+                log.error(text)
+                fail(text)
+                return
             if deferred is None:
                 raise
             log.exception('Cassandra %s failed' % name)
@@ -260,14 +272,44 @@ class FileTokenStorage(object):
 
 
 class CassandraConnection(object, metaclass=Singleton):
-    @run_in_cassandra_thread
+    """The connection to Cassandra. Tried until it is made: the driver reconnects only one it once had."""
+
+    DELAYS = (1, 5, 15, 30)  # seconds, the last one repeated
+
     def __init__(self):
+        self.connected = False
+        self._failures = 0
+        self._waiting = []
+        self._connect()
+
+    def when_connected(self, call):
+        """Do call now, or once connected. For the cassandra thread, where it is done."""
+        if self.connected:
+            call()
+        else:
+            self._waiting.append(call)
+
+    @run_in_cassandra_thread
+    def _connect(self):
+        from cassandra.io import twistedreactor
         try:
-            from cassandra.io import twistedreactor
-            self.session = connection.setup(CassandraConfig.cluster_contact_points, CassandraConfig.keyspace, load_balancing_policy=DCAwareRoundRobinPolicy(), protocol_version=4, connection_class=twistedreactor.TwistedConnection)
-        except NoHostAvailable:
-            log.error("Not able to connect to any of the Cassandra contact points")
-            raise StorageError
+            connection.setup(CassandraConfig.cluster_contact_points, CassandraConfig.keyspace, load_balancing_policy=DCAwareRoundRobinPolicy(), protocol_version=4, connection_class=twistedreactor.TwistedConnection)
+        except Exception as e:
+            # also a name that does not resolve yet, when the whole server starts
+            delay = self.DELAYS[min(self._failures, len(self.DELAYS) - 1)]
+            self._failures += 1
+            log.error('Not able to connect to any of the Cassandra contact points, trying again in %d seconds: %s: %s' % (delay, type(e).__name__, e))
+            reactor.callFromThread(reactor.callLater, delay, self._connect)
+            return
+        self.connected = True
+        if self._failures:
+            log.info('Connected to Cassandra after %d failed attempts' % self._failures)
+        waiting, self._waiting = self._waiting, []
+        for call in waiting:
+            try:
+                call()
+            except Exception as e:
+                log.error('Cassandra: what waited for the connection failed: %s' % cassandra_error(e))
 
 
 class CassandraTokenStorage(object):
@@ -866,7 +908,7 @@ class CassandraRetryQueue(object):
 
     @staticmethod
     def _can_retry(error):
-        return isinstance(error, (NoHostAvailable, OperationTimedOut, RequestExecutionException, DriverException)) and not isinstance(error, InvalidRequest)
+        return cassandra_not_connected(error) or isinstance(error, (NoHostAvailable, OperationTimedOut, RequestExecutionException, DriverException)) and not isinstance(error, InvalidRequest)
 
     def run(self, what, call, given_up=None):
         """Do call now, or later when Cassandra does not answer. given_up is called when it is never done."""
@@ -949,7 +991,7 @@ class CassandraMessageStorage(object):
 
     @run_in_cassandra_thread
     def load(self):
-        CassandraConnection()
+        CassandraConnection().when_connected(partial(self._retry_queue.flush, always=True))
 
     def __getitem__(self, key):
         deferred = defer.Deferred()

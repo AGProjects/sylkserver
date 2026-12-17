@@ -197,7 +197,10 @@ class CallRecords(object, metaclass=Singleton):
     def _recover(self, node, started, last_alive):
         from .models.storage.cassandra import CallRecord, CallRecordByAccount, CallRecordByDay, CallRecordByMonth
         from .storage import CassandraConnection
-        CassandraConnection()
+        cassandra = CassandraConnection()
+        if not cassandra.connected:
+            cassandra.when_connected(lambda: self._recover(node, started, last_alive))
+            return
 
         def utc(value):
             return value if value is None or value.tzinfo else value.replace(tzinfo=datetime.timezone.utc)
