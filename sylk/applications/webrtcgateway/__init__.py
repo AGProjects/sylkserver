@@ -647,7 +647,8 @@ class WebRTCGatewayApplication(SylkApplication):
             return
         if parsed.content_type in MessageHandler.OWN_DEVICE_REQUESTS:
             return
-        if replicated:
+        outgoing = replicated or MessageHandler.is_own_record(parsed.content_type, sender, destination)
+        if outgoing:
             if parsed.content_type == IMDNDocument.content_type:
                 return
             content = sylkrtc.AccountMessageRequest(transaction='1', account=sender, uri=destination, message_id=parsed.message_id,
@@ -668,7 +669,7 @@ class WebRTCGatewayApplication(SylkApplication):
                                                 content_type=parsed.content_type, timestamp=str(parsed.timestamp),
                                                 disposition_notification=parsed.disposition, message_id=parsed.message_id,
                                                 metadata=parsed.metadata)
-        account.handler.post_backend_event(account.handler.forked_message, account.account_info.id, event, replicated)
+        account.handler.post_backend_event(account.handler.forked_message, account.account_info.id, event, outgoing)
 
     def _answer_public_key_lookup(self, message_request, data, account):
         """A public key lookup is answered with what the server keeps, so a client can tell

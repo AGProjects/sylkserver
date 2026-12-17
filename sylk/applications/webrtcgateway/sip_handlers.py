@@ -505,6 +505,31 @@ class MessageHandler(object):
         found.addCallback(remove)
         found.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {recipient}'))
 
+    # What a device of an account sends to the account itself about what it did. The other
+    # devices get it as one of the messages the account sent, not as one it received.
+    OWN_RECORD_CONTENT_TYPES = ('application/blink-call-detail-record',)
+
+    @classmethod
+    def is_own_record(cls, content_type, sender, recipient):
+        return content_type in cls.OWN_RECORD_CONTENT_TYPES and sender == recipient
+
+    def _outgoing_event(self, account):
+        """What tells the clients of the account about a message it sent itself."""
+        return sylkrtc.AccountSyncEvent(account=account.account,
+                                        type='message',
+                                        action='add',
+                                        content=sylkrtc.AccountMessageRequest(
+                                            transaction='1',
+                                            account=account.account,
+                                            uri=f'{self.to_header.uri.user}@{self.to_header.uri.host}',
+                                            message_id=self.parsed_message.message_id,
+                                            content=self.parsed_message.content,
+                                            content_type=self.parsed_message.content_type,
+                                            timestamp=str(self.parsed_message.timestamp),
+                                            server_generated=True,
+                                            metadata=self.parsed_message.metadata
+                                        ))
+
     def _store_message_for_sender(self, account):
         ignored_content_types = ("application/im-iscomposing+xml", 'text/pgp-public-key', IMDNDocument.content_type, 'application/sylk-storage-changed')
         if self.parsed_message.content_type in ignored_content_types:
@@ -533,20 +558,7 @@ class MessageHandler(object):
                                      state='accepted',
                                      metadata=self.parsed_message.metadata)
 
-        message = sylkrtc.AccountSyncEvent(account=account.account,
-                                           type='message',
-                                           action='add',
-                                           content=sylkrtc.AccountMessageRequest(
-                                               transaction='1',
-                                               account=account.account,
-                                               uri=f'{self.to_header.uri.user}@{self.to_header.uri.host}',
-                                               message_id=self.parsed_message.message_id,
-                                               content=self.parsed_message.content,
-                                               content_type=self.parsed_message.content_type,
-                                               timestamp=str(self.parsed_message.timestamp),
-                                               server_generated=True,
-                                               metadata=self.parsed_message.metadata
-                                           ))
+        message = self._outgoing_event(account)
 
         notification_center = NotificationCenter()
         notification_center.post_notification(name='SIPApplicationGotOutgoingAccountMessage', sender=account.account, data=message)
@@ -609,6 +621,7 @@ class MessageHandler(object):
                                                   sender=account.account,
                                                   data=NotificationData(message=message, sender=self.parsed_message.sender))
         else:
+            own = self.is_own_record(self.parsed_message.content_type, str(self.parsed_message.sender.uri), account.account)
             if self.parsed_message.content_type in unjournaled_content_types:
                 messaging_log.debug('not storing {content_type} message for account {account}'.format(content_type=self.parsed_message.content_type, account=account.account))
             elif self.skip_journal is not Null:
@@ -617,13 +630,13 @@ class MessageHandler(object):
                 messaging_log.debug('storing {content_type} message {message_id} for account {account} from {originator.uri}'.format(content_type=self.parsed_message.content_type, message_id=self.parsed_message.message_id, originator=self.parsed_message.sender, account=account.account))
                 self.message_storage.add(account=account.account,
                                          contact=str(self.parsed_message.sender.uri),
-                                         direction='incoming',
+                                         direction='outgoing' if own else 'incoming',
                                          content=self.parsed_message.content,
                                          content_type=self.parsed_message.content_type,
                                          timestamp=str(self.parsed_message.timestamp),
                                          disposition_notification=self.parsed_message.disposition,
                                          message_id=self.parsed_message.message_id,
-                                         state='received',
+                                         state='accepted' if own else 'received',
                                          metadata=self.parsed_message.metadata)
 
             message = sylkrtc.AccountMessageEvent(account=account.account,
@@ -635,7 +648,10 @@ class MessageHandler(object):
                                                   message_id=self.parsed_message.message_id,
                                                   metadata=self.parsed_message.metadata)
 
-            notification_center.post_notification(name='SIPApplicationGotAccountMessage', sender=account.account, data=message)
+            if own:
+                notification_center.post_notification(name='SIPApplicationGotOutgoingAccountMessage', sender=account.account, data=self._outgoing_event(account))
+            else:
+                notification_center.post_notification(name='SIPApplicationGotAccountMessage', sender=account.account, data=message)
 
             if self.parsed_message.content_type == 'application/sylk-request':
                 push.message(originator=self.parsed_message.sender, destination=account.account, badge=1, call_id=self.parsed_message.message_id, message=self.parsed_message)
