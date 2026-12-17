@@ -4910,6 +4910,15 @@ class ConnectionHandler(object):
         self.log.messaging.info(text)
         self.send(event)
 
+    def forked_sync_event(self, account_id, event):
+        """What another device of the account read or removed, from the copy the SylkServer that
+        handled it sent to this connection's contact."""
+        account_info = self.accounts_map.get(account_id)
+        if account_info is None or not account_info.auth_state:
+            return
+        self.log.messaging.info('received {} {} sync event (forked copy)'.format(event.type, event.action))
+        self.send(event)
+
     def _NH_SIPApplicationGotAccountRemoveMessage(self, notification):
         try:
             account_info = self.accounts_map[notification.sender]

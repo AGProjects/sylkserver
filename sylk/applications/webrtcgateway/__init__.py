@@ -1,8 +1,10 @@
 
+import json
 import os
 import time
 import errno
 import re
+import uuid
 
 from functools import partial
 
@@ -13,6 +15,7 @@ from sipsimple.configuration.settings import SIPSimpleSettings
 from sipsimple.payloads.imdn import IMDNDocument
 from sipsimple.streams.msrp.chat import CPIMPayload, CPIMParserError
 from sipsimple.threading import run_in_thread
+from sipsimple.util import ISOTimestamp
 from twisted.internet import defer, reactor
 from zope.interface import implementer
 
@@ -526,12 +529,73 @@ class WebRTCGatewayApplication(SylkApplication):
     # what is never journalled.
     FORKED_SKIPPED_CONTENT_TYPES = ('application/im-iscomposing+xml', 'application/sylk-storage-changed')
 
+    # What a SylkServer sends (not as CPIM) to the devices of an account when one of them read or
+    # removed something. Content type: (type and action of the sync event, its content)
+    FORKED_SYNC_EVENTS = {
+        'application/sylk-conversation-read': ('conversation', 'read', sylkrtc.AccountMarkConversationReadEventData),
+        'application/sylk-conversation-remove': ('conversation', 'remove', sylkrtc.AccountConversationRemoveEventData),
+        'application/sylk-message-remove': ('message', 'remove', sylkrtc.AccountMessageRemoveEventData),
+    }
+    # The own device requests as relayed. Content type: the payload field with its id
+    FORKED_OWN_DEVICE_REQUESTS = {content_type: id_field for _, content_type, id_field in MessageHandler.OWN_DEVICE_REQUESTS.values()}
+
+    @staticmethod
+    def _sent_by_other_node(headers):
+        """Whether another SylkServer of the SIP Thor network sent a request that came through the proxies.
+
+        Every proxy notes in the Via of who sent it the request the address it came from, so the
+        first address that is not a proxy's is the sender's. The Vias below may be made up."""
+        locations = FileLocations()
+        nodes = locations.live_nodes() - {locations.node}
+        if not nodes:
+            return False
+        from sylk.interfaces.sipthor import ConferenceNode
+        network = ConferenceNode().networks.get('sip_proxy')
+        proxies = {node.decode() if isinstance(node, bytes) else node for node in network.nodes} if network is not None else set()
+        vias = headers.get('Via') or []
+        for via in vias if isinstance(vias, (list, tuple)) else [vias]:
+            address = (getattr(via, 'parameters', None) or {}).get('received') or getattr(via, 'host', None)
+            address = address.decode(errors='replace') if isinstance(address, bytes) else address
+            if address not in proxies:
+                return address in nodes
+        return False
+
+    def _forked_sync_event(self, account, content_type, data):
+        """A read, a removal or a request of one of the account's devices, handled by another node.
+
+        Anyone can send a message of these types, so only those of a SylkServer are taken. This
+        node's own are not: it told its clients when it handled them."""
+        if not self._sent_by_other_node(data.headers):
+            return
+        account_id = account.account_info.id
+        try:
+            body = data.body.decode() if isinstance(data.body, bytes) else data.body
+            payload = json.loads(body)
+            if content_type in self.FORKED_SYNC_EVENTS:
+                event_type, action, event_data = self.FORKED_SYNC_EVENTS[content_type]
+                content = event_data(**{name: payload[name] for name in ('contact', 'message_id', 'timestamp', 'direction') if name in payload and hasattr(event_data, name)})
+                event = sylkrtc.AccountSyncEvent(account=account_id, type=event_type, action=action, content=content)
+            else:
+                event = sylkrtc.AccountMessageEvent(account=account_id, sender=sylkrtc.SIPIdentity(uri=account_id, display_name=''), content=body,
+                                                    content_type=content_type, timestamp=payload.get('timestamp') or str(ISOTimestamp.now()),
+                                                    disposition_notification=[], message_id=str(payload.get(self.FORKED_OWN_DEVICE_REQUESTS[content_type]) or uuid.uuid4()))
+        except Exception as e:
+            messaging_log.warning('Forked %s for %s not understood: %s' % (content_type, account_id, e))
+            return
+        if content_type in self.FORKED_SYNC_EVENTS:
+            account.handler.post_backend_event(account.handler.forked_sync_event, account_id, event)
+        else:
+            account.handler.post_backend_event(account.handler.forked_message, account_id, event, False)
+
     def _forked_to_contact(self, data):
         """A MESSAGE the proxy forked to a contact of this node's WebRTC client: told live to that client."""
         account = find_contact(data.request_uri)
         if account is None or account.handler.state != 'started':
             return
         content_type = data.headers.get('Content-Type', Null).content_type
+        if content_type is not Null and (content_type in self.FORKED_SYNC_EVENTS or content_type in self.FORKED_OWN_DEVICE_REQUESTS):
+            self._forked_sync_event(account, content_type, data)
+            return
         from_header, to_header = data.headers.get('From', Null), data.headers.get('To', Null)
         if content_type != 'message/cpim' or Null in (from_header, to_header) or not data.body:
             return  # only CPIM copies carry the Message-ID the client knows the message by
