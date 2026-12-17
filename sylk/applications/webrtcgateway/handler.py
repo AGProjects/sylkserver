@@ -4225,6 +4225,28 @@ class ConnectionHandler(object):
         self.log.debug('{session.direction} session {session.id} media {medium} receiving={receiving}'.format(
             session=session_info, medium=medium, receiving=receiving))
 
+    @staticmethod
+    def _in_call_sender(session_info, claimed, display_name=None):
+        """Who sent a message received in a call: the other party of the call.
+
+        The From inside a CPIM message (claimed) is written by the other party, who could put
+        anyone there. It is taken only in a call the account placed to one of our own conferences:
+        the room relays what the participants write, and checks their From. In an incoming call
+        it is not, as the proxy does not authenticate a caller that says it is a conference."""
+        remote = session_info.remote_identity
+        uri = _aor_text(remote.uri)
+        if claimed is not None:
+            if session_info.direction == 'outgoing':
+                host = uri.rpartition('@')[2].partition(':')[0].lower()
+                own_hosts = {'conference.' + session_info.account.id.rpartition('@')[2].lower()}
+                if GeneralConfig.videoconference_domain:
+                    own_hosts.add(GeneralConfig.videoconference_domain.lower())
+                if host in own_hosts:
+                    uri = '{}@{}'.format(_text(claimed.uri.user), _text(claimed.uri.host))
+                    return sylkrtc.SIPIdentity(uri=uri, display_name=_text(claimed.display_name) or None)
+            display_name = claimed.display_name
+        return sylkrtc.SIPIdentity(uri=uri, display_name=_text(remote.display_name or display_name) or None)
+
     def sip_session_message(self, session_info, content, content_type, sender_uri, sender_display_name=None):
         # An in-dialog SIP MESSAGE
         if session_info.call_link is not None:
@@ -4242,19 +4264,17 @@ class ConnectionHandler(object):
             else:
                 body = cpim_message.content if isinstance(cpim_message.content, str) else cpim_message.content.decode()
                 content_type = cpim_message.content_type
-                sender = cpim_message.sender or FromHeader(SIPURI.parse('{}'.format(sender_uri)), sender_display_name)
                 disposition = next(([item.strip() for item in header.value.split(',')] for header in cpim_message.additional_headers if header.name == 'Disposition-Notification'), None)
                 message_id = next((header.value for header in cpim_message.additional_headers if header.name == 'Message-ID'), None)
                 metadata = metadata_from_cpim_headers(cpim_message.additional_headers)
         else:
             body = content
-            sender = FromHeader(SIPURI.parse('{}'.format(sender_uri)), sender_display_name)
             disposition = None
             metadata = None
             message_id = str(uuid.uuid4())
 
         timestamp = str(cpim_message.timestamp) if cpim_message is not None and cpim_message.timestamp is not None else str(ISOTimestamp.now())
-        sender = sylkrtc.SIPIdentity(uri=str(sender.uri), display_name=sender.display_name)
+        sender = self._in_call_sender(session_info, cpim_message.sender if cpim_message is not None else None, sender_display_name)
 
         if content_type in ("application/im-iscomposing+xml", "text/pgp-public-key"):
             return
@@ -4303,11 +4323,7 @@ class ConnectionHandler(object):
         disposition = next(([item.strip() for item in header.value.split(',')] for header in headers if header.name == 'Disposition-Notification'), None)
         metadata = metadata_from_cpim_headers(headers)
         timestamp = str(message.timestamp) if message.timestamp is not None else str(ISOTimestamp.now())
-        if message.sender is not None:
-            sender_uri = message.sender.uri
-            sender = sylkrtc.SIPIdentity(uri='{}@{}'.format(_text(sender_uri.user), _text(sender_uri.host)), display_name=_text(message.sender.display_name) or None)
-        else:
-            sender = sylkrtc.SIPIdentity(uri=_aor_text(session_info.remote_identity.uri), display_name=session_info.remote_identity.display_name or None)
+        sender = self._in_call_sender(session_info, message.sender)
         storage = MessageStorage()
 
         if content_type == IMDNDocument.content_type:

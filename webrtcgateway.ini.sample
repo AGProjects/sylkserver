@@ -135,6 +135,12 @@
 ; listening IP to the trusted list in the main configuration
 ; local_sip_messages =
 
+; The domain of your own SIP conferences, when it is not conference.<domain of
+; the account>. In a call to a room of this domain, messages are shown as sent by
+; the participant the room names. In any other call they are shown as sent by the
+; other party of the call
+; videoconference_domain = conference.example.com
+
 ; Application directory. This set the path where the application stores non
 ; temporary files
 ; application_dir = /var/lib/sylkserver/webrtcgateway

@@ -316,6 +316,11 @@ class GeneralConfig(ConfigSection):
     sylk_push_proxy_timeout = 10
     xcap_url = ConfigSetting(type=URL, value='')
     local_sip_messages = False
+    # The domain of this server's own SIP conferences. In a call to a room there,
+    # the sender of a message is the participant the room names (see
+    # ConnectionHandler._in_call_sender). conference.<domain of the account>
+    # is always taken as one.
+    videoconference_domain = ConfigSetting(type=Domain, value=None)
     filetransfer_expire_days = 15
     # With SIP Thor, a file transfer stored on another node is fetched from it
     # over https://<node ip>:<[WebServer] local_port>. When enabled, the
