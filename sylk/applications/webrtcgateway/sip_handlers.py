@@ -59,6 +59,10 @@ class ParsedSIPMessage(SIPMessage):
         self.metadata = metadata
 
 
+# On the text notice of a file transfer for the SIP devices: the WebRTC clients get the transfer itself.
+SIP_ONLY_HEADER = 'X-Sylk-Sip-Only'
+
+
 @implementer(IObserver)
 class ReplicatedMessage(Message):
     def __init__(self, from_header, to_header, route_header, content_type, body, credentials=None, extra_headers=None):
@@ -147,7 +151,7 @@ class MessageHandler(object):
                     return None
 
             disposition = None
-            message_id = str(uuid.uuid4())
+            message_id = self._request_message_id()
             content_type = str(self.content_type)
             message_metadata = None
 
@@ -173,6 +177,14 @@ class MessageHandler(object):
 
         return ParsedSIPMessage(body, content_type, sender=sender, disposition=disposition, message_id=message_id, timestamp=timestamp, destination=destination,
                                 metadata=message_metadata)
+
+    def _request_message_id(self):
+        """The id of a message that has none (not CPIM): the same on every node, as all the copies of
+        a request the proxy forks have its Call-ID and CSeq."""
+        call_id, cseq = self._header_text('Call-ID'), self._header_text('CSeq')
+        if call_id is None or cseq is None:
+            return str(uuid.uuid4())
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f'{call_id}/{cseq}/{self.from_header.uri.user}@{self.from_header.uri.host}'))
 
     def _header_text(self, name):
         """The value of a header of the incoming request, as text, or None."""
@@ -862,8 +874,8 @@ class FileTransferHandler(object):
 
                 if not metadata.filename.endswith('.asc'):
                     payload = transfer_data.message_payload
-                    message_handler.outgoing_replicated_message(f'sip:{metadata.receiver.uri}', payload, identity=f'sip:{metadata.sender.uri}')
-                    message_handler.outgoing_message(f'sip:{metadata.receiver.uri}', payload, identity=f'sip:{metadata.sender.uri}')
+                    message_handler.outgoing_replicated_message(f'sip:{metadata.receiver.uri}', payload, identity=f'sip:{metadata.sender.uri}', extra_headers=[Header(SIP_ONLY_HEADER, 'yes')])
+                    message_handler.outgoing_message(f'sip:{metadata.receiver.uri}', payload, identity=f'sip:{metadata.sender.uri}', extra_headers=[Header(SIP_ONLY_HEADER, 'yes')])
         else:
             pass
 

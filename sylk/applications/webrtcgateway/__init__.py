@@ -34,7 +34,7 @@ from .cdr import CallRecords
 from .janus_events import JanusEvents
 from .videoroom_home import VideoroomHomes
 from .sip_backends.sipsimple import SIPSimpleBackend, contact_token, find_contact
-from .sip_handlers import FileTransferHandler, MessageHandler
+from .sip_handlers import FileTransferHandler, MessageHandler, SIP_ONLY_HEADER
 from .logger import log, messaging_log, addressbook_log, file_transfers_log, LogCategories, QUIET_CONTENT_TYPES
 from .errors import StorageError
 from .storage import TokenStorage, MessageStorage, transfer_folder_names
@@ -597,14 +597,17 @@ class WebRTCGatewayApplication(SylkApplication):
             self._forked_sync_event(account, content_type, data)
             return
         from_header, to_header = data.headers.get('From', Null), data.headers.get('To', Null)
-        if content_type != 'message/cpim' or Null in (from_header, to_header) or not data.body:
-            return  # only CPIM copies carry the Message-ID the client knows the message by
+        if Null in (content_type, from_header, to_header) or not data.body:
+            return
+        if content_type != 'message/cpim' and (content_type.startswith(('application/sylk-', 'text/pgp-')) or data.headers.get(SIP_ONLY_HEADER, Null) is not Null):
+            return  # a request to a SylkServer, or its answer or notice to the SIP devices
         sender = '%s@%s' % (from_header.uri.user, from_header.uri.host)
         destination = '%s@%s' % (to_header.uri.user, to_header.uri.host)
         replicated = data.headers.get('X-Replicated-Message', Null) is not Null
         if from_header.uri.user == 'sylkserver' or account.account_info.id != (sender if replicated else destination):
             return
         handler = MessageHandler()
+        handler.sip_headers = data.headers
         handler.content_type, handler.body = content_type, data.body
         handler.from_header, handler.to_header = from_header, to_header
         handler.content_encoding = data.headers.get('Content-Encoding', Null).body

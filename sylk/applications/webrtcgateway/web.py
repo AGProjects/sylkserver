@@ -17,6 +17,7 @@ from application.notification import IObserver, NotificationCenter
 from application.python.types import Singleton
 from application.system import makedirs
 from autobahn.twisted.resource import WebSocketResource
+from sipsimple.core import Header
 from sipsimple.streams.msrp.filetransfer import FileSelector
 from sipsimple.threading import run_in_thread
 from sipsimple.threading.green import call_in_green_thread
@@ -58,7 +59,7 @@ from .metrics import Metrics
 from .models import sylkrtc
 from .protocol import SYLK_WS_PROTOCOL
 from .push_proxy import PushProxy
-from .sip_handlers import MessageHandler
+from .sip_handlers import MessageHandler, SIP_ONLY_HEADER
 from .errors import StorageError
 from .storage import CASSANDRA_MODULES_AVAILABLE, MessageStorage, TokenStorage, transfer_folder_names
 
@@ -625,8 +626,8 @@ class WebRTCGatewayWeb(object, metaclass=Singleton):
         message_handler.outgoing_message(f'sip:{metadata.receiver.uri}', xml_payload, content_type='message/cpim', identity=f'sip:{metadata.sender.uri}')
 
         if not metadata.filename.endswith('.asc'):
-            message_handler.outgoing_replicated_message(f'sip:{metadata.receiver.uri}', transfer_data.message_payload, content_type='text/plain', identity=f'sip:{metadata.sender.uri}')
-            message_handler.outgoing_message(f'sip:{metadata.receiver.uri}', transfer_data.message_payload, content_type='text/plain', identity=f'sip:{metadata.sender.uri}')
+            message_handler.outgoing_replicated_message(f'sip:{metadata.receiver.uri}', transfer_data.message_payload, content_type='text/plain', identity=f'sip:{metadata.sender.uri}', extra_headers=[Header(SIP_ONLY_HEADER, 'yes')])
+            message_handler.outgoing_message(f'sip:{metadata.receiver.uri}', transfer_data.message_payload, content_type='text/plain', identity=f'sip:{metadata.sender.uri}', extra_headers=[Header(SIP_ONLY_HEADER, 'yes')])
 
         return "OK"
 
