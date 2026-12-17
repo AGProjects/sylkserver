@@ -127,7 +127,6 @@ class MessageHandler(object):
             cpim_message = CPIMPayload.decode(self.body)
             body = cpim_message.content if isinstance(cpim_message.content, str) else cpim_message.content.decode()
             content_type = cpim_message.content_type
-            sender = cpim_message.sender or self.from_header
             disposition = next(([item.strip() for item in header.value.split(',')] for header in cpim_message.additional_headers if header.name == 'Disposition-Notification'), None)
             message_id = next((header.value for header in cpim_message.additional_headers if header.name == 'Message-ID'), str(uuid.uuid4()))
             message_metadata = metadata_from_cpim_headers(cpim_message.additional_headers)
@@ -147,14 +146,14 @@ class MessageHandler(object):
                     log.error('error decoding body %s' %e);
                     return None
 
-            sender = self.from_header
             disposition = None
             message_id = str(uuid.uuid4())
             content_type = str(self.content_type)
             message_metadata = None
 
         timestamp = str(cpim_message.timestamp) if cpim_message is not None and cpim_message.timestamp is not None else str(ISOTimestamp.now())
-        sender = sylkrtc.SIPIdentity(uri=str(sender.uri), display_name=sender.display_name)
+        # the SIP From: the proxy authenticated it, a CPIM From is whatever the sender wrote
+        sender = sylkrtc.SIPIdentity(uri=f'{self.from_header.uri.user}@{self.from_header.uri.host}', display_name=self.from_header.display_name)
         destination = sylkrtc.SIPIdentity(uri=str(self.to_header.uri), display_name=self.to_header.display_name)
 
         if content_type == FTHTTPDocument.content_type:
