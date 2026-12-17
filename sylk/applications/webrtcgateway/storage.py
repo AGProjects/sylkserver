@@ -997,6 +997,50 @@ class CassandraMessageStorage(object):
     def load(self):
         CassandraConnection().when_connected(partial(self._retry_queue.flush, always=True))
 
+    _written_statements = None
+
+    @classmethod
+    def _written_prepared(cls):
+        if cls._written_statements is None:
+            session = connection.get_session()
+            cls._written_statements = (session,
+                                       session.prepare(f'SELECT created_at, WRITETIME(created_at) AS written FROM {ChatMessageIdMapping.column_family_name()} WHERE message_id = ?'),
+                                       session.prepare(f'SELECT created_at, message_id, WRITETIME(content_type) AS written FROM {ChatMessage.column_family_name()} WHERE account = ? AND created_at >= ?'))
+        return cls._written_statements
+
+    @classmethod
+    def _written_after(cls, account, message_id, since):
+        """The rows of the account written after this message, or else since then, in the order they
+        were written: a list of (created_at, message ID).
+
+        Cassandra keeps when each row was written (microseconds, UTC). created_at does not give that
+        order: it is the local time of the node that wrote the row, or of the other's, or of the
+        first attempt to write it. So it only limits what is read, with a margin."""
+        session, read_noted, read_written = cls._written_prepared()
+        noted = None
+        if message_id:
+            try:
+                noted = next(iter(session.execute(read_noted, (message_id,))), None)
+            except InvalidRequest:
+                pass
+        after = None
+        if noted is not None:
+            start = cls._column(noted, 'created_at') - cls.ROW_TIME_MARGIN
+        elif since:
+            since = ISOTimestamp(since)
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=datetime.timezone.utc)
+            start = since - cls.ROW_TIME_MARGIN
+            after = (int(since.timestamp() * 1000000), '')
+        else:
+            start = datetime.datetime.now() - datetime.timedelta(days=3)
+        rows = [(cls._column(row, 'written') or 0, cls._column(row, 'message_id'), cls._column(row, 'created_at')) for row in session.execute(read_written, (account, start))]
+        if noted is not None:
+            # a message the account deleted since has no row: its ID was noted just after it was
+            # written, maybe by the other node again. Some may be sent twice, none is missed
+            after = next(((written, row_id) for written, row_id, _ in rows if row_id == message_id), ((cls._column(noted, 'written') or 0) - 5000000, ''))
+        return [(created_at, row_id) for written, row_id, created_at in sorted(rows) if after is None or (written, row_id) > after]
+
     def __getitem__(self, key):
         deferred = defer.Deferred()
 
@@ -1004,20 +1048,16 @@ class CassandraMessageStorage(object):
         def query_messages(key, message_id, since):
             self._retry_queue.flush()
             messages = []
-            try:
-                timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
-            except (IndexError, InvalidRequest):
-                if since:
-                    timestamp = ISOTimestamp(since)
-                else:
-                    timestamp = datetime.datetime.now() - datetime.timedelta(days=3)
-            else:
-                timestamp = timestamp.created_at
+            order = {row: position for position, row in enumerate(self._written_after(key, message_id, since))}
+            if not order:
+                reactor.callFromThread(deferred.callback, messages)
+                return
+            start = min(created_at for created_at, _ in order)
+            found = [message for message in ChatMessage.objects(ChatMessage.account == key, ChatMessage.created_at >= start).limit(None)
+                     if (message.created_at, message.message_id) in order]
+            found.sort(key=lambda message: order[(message.created_at, message.message_id)])
 
-            if since and not message_id:
-                timestamp = ISOTimestamp(since)
-
-            for message in ChatMessage.objects(ChatMessage.account == key, ChatMessage.created_at > timestamp).limit(None):
+            for message in found:
                 timestamp_naive = message.msg_timestamp
                 try:
                     timestamp_utc = timestamp_naive.replace(tzinfo=datetime.timezone.utc)
