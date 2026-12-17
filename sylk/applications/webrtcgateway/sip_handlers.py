@@ -465,8 +465,10 @@ class MessageHandler(object):
         removed.addErrback(storage_errback(messaging_log, f'Message {message_id} of {account} not removed'))
 
     def remove_from_recipient(self, sender, recipient, message_id):
-        """The sender deleted a message: delete it from the journal of its recipient, and tell the
-        clients of the recipient connected here. Only one the recipient got from this sender."""
+        """The sender deleted a message: delete it from the journal and the devices of its recipient.
+
+        Only one the recipient got from this sender. The devices are told as when one of them deletes
+        it: those connected here directly, the others and SIP through the proxy."""
         def remove(found):
             if not found:
                 return
@@ -485,6 +487,7 @@ class MessageHandler(object):
 
             event = sylkrtc.AccountSyncEvent(account=recipient, type='message', action='remove', content=content)
             NotificationCenter().post_notification(name='SIPApplicationGotAccountRemoveMessage', sender=recipient, data=event)
+            self.outgoing_message(f'sip:{recipient}', json.dumps(content.__data__), 'application/sylk-message-remove', f'sip:{sender}')
             messaging_log.info(f'Message {message_id} deleted by {sender} is removed from its recipient {recipient}')
 
         found = self.message_storage.find_message(recipient, message_id, contact=sender, direction='incoming')
