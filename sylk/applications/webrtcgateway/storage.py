@@ -5,8 +5,9 @@ import hashlib
 import json
 import os
 import pickle as pickle
+import time
 from functools import partial
-from collections import defaultdict
+from collections import defaultdict, deque
 from shutil import rmtree
 from types import SimpleNamespace
 
@@ -530,6 +531,9 @@ class FileMessageStorage(object):
         except KeyError:
             return None
 
+    def wait_for_account(self, account, what):
+        return self.get_account(account)
+
     def get_account_token(self, account):
         try:
             if datetime.datetime.now() < datetime.datetime.fromisoformat(str(self._accounts[account]['token_expire'])):
@@ -843,7 +847,106 @@ class FileMessageStorage(object):
         return deferred
 
 
+class CassandraRetryQueue(object):
+    """What could not be done because Cassandra did not answer, tried again until it does.
+
+    Kept in memory: lost when SylkServer stops. Used only in the cassandra thread, which does one
+    thing at a time. A retry stops at the first failure, so an outage costs one attempt, however
+    much is waiting."""
+
+    DELAYS = (1, 5, 30, 60)  # seconds, the last one repeated
+    MAX_AGE = 3600
+    MAX_SIZE = 2000
+
+    def __init__(self):
+        self._items = deque()  # (what, call, given_up, since)
+        self._retries = 0
+        self._last_failure = None
+        self._scheduled = False
+
+    @staticmethod
+    def _can_retry(error):
+        return isinstance(error, (NoHostAvailable, OperationTimedOut, RequestExecutionException, DriverException)) and not isinstance(error, InvalidRequest)
+
+    def run(self, what, call, given_up=None):
+        """Do call now, or later when Cassandra does not answer. given_up is called when it is never done."""
+        try:
+            call()
+        except Exception as e:
+            if not self._can_retry(e):
+                raise
+            self._last_failure = time.monotonic()
+            self._wait(what, call, given_up, cassandra_error(e))
+        else:
+            self._flush(answers=True)
+
+    def run_after(self, what, call):
+        """As run, but never before what is already waiting."""
+        self._flush()
+        if self._items:
+            self._wait(what, call, None, 'others wait')
+        else:
+            self.run(what, call)
+
+    def flush(self, always=False):
+        """Do what is waiting. Not when Cassandra failed just now, unless always."""
+        if always or self._last_failure is None or time.monotonic() - self._last_failure >= 1:
+            self._flush()
+
+    def _wait(self, what, call, given_up, reason):
+        if len(self._items) >= self.MAX_SIZE:
+            log.error('%s: lost, %d others wait for Cassandra: %s' % (what, len(self._items), reason))
+            if given_up is not None:
+                given_up()
+            return
+        self._items.append((what, call, given_up, time.monotonic()))
+        log.warning('%s: waits for Cassandra (%d waiting): %s' % (what, len(self._items), reason))
+        self._schedule()
+
+    def _flush(self, answers=False):
+        """answers: Cassandra does, so the one that fails is put behind the others."""
+        while self._items:
+            what, call, given_up, since = item = self._items.popleft()
+            age = time.monotonic() - since
+            try:
+                call()
+            except Exception as e:
+                if self._can_retry(e) and age < self.MAX_AGE:
+                    if answers:
+                        self._items.append(item)
+                    else:
+                        self._items.appendleft(item)
+                    self._last_failure = time.monotonic()
+                    self._schedule()
+                    return
+                log.error('%s: lost after %d seconds: %s' % (what, age, cassandra_error(e)))
+                if given_up is not None:
+                    given_up()
+                if self._can_retry(e):
+                    self._last_failure = time.monotonic()
+                    if self._items:
+                        self._schedule()
+                    return
+            else:
+                log.info('%s: done after %d seconds (%d waiting)' % (what, age, len(self._items)))
+        self._retries = 0
+
+    def _schedule(self):
+        if not self._scheduled:
+            self._scheduled = True
+            delay = self.DELAYS[min(self._retries, len(self.DELAYS) - 1)]
+            reactor.callFromThread(reactor.callLater, delay, self._retry)
+
+    @run_in_cassandra_thread
+    def _retry(self):
+        self._scheduled = False
+        self._retries += 1
+        self._flush()
+
+
 class CassandraMessageStorage(object):
+    _retry_queue = CassandraRetryQueue()
+
     @run_in_cassandra_thread
     def load(self):
         CassandraConnection()
@@ -853,6 +956,7 @@ class CassandraMessageStorage(object):
 
         @run_in_cassandra_thread(deferred=deferred)
         def query_messages(key, message_id, since):
+            self._retry_queue.flush()
             messages = []
             try:
                 timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
@@ -898,6 +1002,28 @@ class CassandraMessageStorage(object):
         query_tokens(account)
         return deferred
 
+    def wait_for_account(self, account, what):
+        """get_account for a message that must not be lost: when Cassandra does not answer, the
+        Deferred fires once it does. It fails with StorageError when that takes too long."""
+        deferred = defer.Deferred()
+
+        def query_account():
+            try:
+                chat_account = ChatAccount.objects(ChatAccount.account == account)[0]
+            except (IndexError, InvalidRequest):
+                chat_account = None
+            reactor.callFromThread(deferred.callback, chat_account)
+
+        def given_up():
+            reactor.callFromThread(deferred.errback, StorageError('no answer about %s' % account))
+
+        @run_in_cassandra_thread(deferred=deferred)
+        def query():
+            self._retry_queue.run(what, query_account, given_up)
+
+        query()
+        return deferred
+
     def get_account_token(self, account):
         deferred = defer.Deferred()
 
@@ -934,6 +1060,7 @@ class CassandraMessageStorage(object):
 
     @run_in_cassandra_thread
     def mark_conversation_read(self, account, contact):
+        self._retry_queue.flush(always=True)
         for message in ChatMessage.objects(ChatMessage.account == account).limit(None):
             if message.contact == contact:
                 if message.content_type == 'application/sylk-conversation-read':
@@ -963,6 +1090,10 @@ class CassandraMessageStorage(object):
 
     @run_in_cassandra_thread
     def update(self, account, state, message_id):
+        self._retry_queue.run_after('State %s of message %s of %s' % (state, message_id, account), partial(self._update, account, state, message_id))
+
+    @staticmethod
+    def _update(account, state, message_id):
         try:
             timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
         except IndexError:
@@ -995,8 +1126,13 @@ class CassandraMessageStorage(object):
             msg_timestamp = datetime.datetime.fromisoformat(timestamp)
         except ValueError:
             msg_timestamp = datetime.datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%S.%f%z")
-        timestamp = datetime.datetime.now()
+        # one timestamp for all the attempts: one that failed may still have written the row
+        self._retry_queue.run('Storing message %s of %s' % (message_id, account),
+                              partial(self._write, account, contact, direction, content, content_type, msg_timestamp,
+                                      disposition_notification, message_id, state, metadata, datetime.datetime.now()))
 
+    @staticmethod
+    def _write(account, contact, direction, content, content_type, msg_timestamp, disposition_notification, message_id, state, metadata, timestamp):
         timestamp_not_found = True
         try:
             created_at = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
@@ -1043,6 +1179,7 @@ class CassandraMessageStorage(object):
 
     @run_in_cassandra_thread
     def removeChat(self, account, contact):
+        self._retry_queue.flush(always=True)
         try:
             messages = ChatMessage.objects(ChatMessage.account == account).limit(None)
         except LWTException:
@@ -1057,6 +1194,7 @@ class CassandraMessageStorage(object):
 
         @run_in_cassandra_thread(deferred=deferred)
         def remove(account, message_id):
+            self._retry_queue.flush(always=True)
             try:
                 timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
             except IndexError:
@@ -1138,6 +1276,7 @@ class CassandraMessageStorage(object):
 
         @run_in_cassandra_thread(deferred=deferred)
         def remove(account, message_ids):
+            self._retry_queue.flush(always=True)
             removed = []
             files = 0
             try:

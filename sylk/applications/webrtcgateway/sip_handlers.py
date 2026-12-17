@@ -7,6 +7,7 @@ import secrets
 import urllib.parse
 import uuid
 import zlib
+from functools import partial
 
 from application.notification import (IObserver, NotificationCenter,
                                       NotificationData)
@@ -723,16 +724,21 @@ class MessageHandler(object):
             self._handle_own_device_request()
             return
 
+        if self.parsed_message.content_type in ('application/im-iscomposing+xml', 'application/sylk-storage-changed'):
+            find_account = self.message_storage.get_account  # of no use later
+        else:
+            find_account = partial(self.message_storage.wait_for_account, what=f'Message {self.parsed_message.message_id} from {self.from_header.uri} to {self.to_header.uri}')
+
         if self.from_sip is not Null:
             messaging_log.debug("message is originating from SIP endpoint")
-            sender_account = self.message_storage.get_account(f'{self.from_header.uri.user}@{self.from_header.uri.host}')
+            sender_account = find_account(f'{self.from_header.uri.user}@{self.from_header.uri.host}')
             if isinstance(sender_account, defer.Deferred):
                 sender_account.addCallback(lambda result: self._store_message_for_sender(result))
                 sender_account.addErrback(storage_errback(messaging_log, f'Message {self.parsed_message.message_id} not stored for the sender'))
             else:
                 self._store_message_for_sender(sender_account)
 
-        account = self.message_storage.get_account(f'{self.to_header.uri.user}@{self.to_header.uri.host}')
+        account = find_account(f'{self.to_header.uri.user}@{self.to_header.uri.host}')
         if isinstance(account, defer.Deferred):
             account.addCallback(lambda result: self._store_message_for_receiver(result))
             account.addErrback(storage_errback(messaging_log, f'Message {self.parsed_message.message_id} not stored for the receiver'))
