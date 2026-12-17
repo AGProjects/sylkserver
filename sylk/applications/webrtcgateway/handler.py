@@ -2575,7 +2575,8 @@ class ConnectionHandler(object):
                 direction = message["direction"] if is_dict else message.direction
                 account = message["account"] if is_dict else message.account
                 contact = message["contact"] if is_dict else message.contact
-                if message_id == msg_id and direction == 'incoming':
+                # only one the recipient got from this account
+                if message_id == msg_id and direction == 'incoming' and (contact or '').lower() == account_info.id.lower():
                     storage = MessageStorage()
                     removed = defer.maybeDeferred(storage.removeMessage, account=account, message_id=message_id)
                     removed.addErrback(storage_errback(self.log.messaging, f'Message {message_id} not removed from the journal of {account}'))

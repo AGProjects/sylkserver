@@ -440,9 +440,10 @@ class MessageHandler(object):
         message_id = self.parsed_message.content
         notification_center = NotificationCenter()
 
-        def remove_message_from_receiver(msg_id, messages):
+        def remove_message_from_receiver(msg_id, messages, sender):
             for message in messages:
-                if message.message_id == msg_id and message.direction == 'incoming':
+                # only one the recipient got from this sender
+                if message.message_id == msg_id and message.direction == 'incoming' and (message.contact or '').lower() == sender.lower():
                     account = message.account
                     message_id = message.message_id
                     removed = defer.maybeDeferred(self.message_storage.removeMessage, account=account, message_id=message_id)
@@ -483,10 +484,10 @@ class MessageHandler(object):
 
             messages = self.message_storage[[contact, '']]
             if isinstance(messages, defer.Deferred):
-                messages.addCallback(lambda result: remove_message_from_receiver(msg_id=message_id, messages=result))
+                messages.addCallback(lambda result: remove_message_from_receiver(msg_id=message_id, messages=result, sender=account))
                 messages.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {contact}'))
             else:
-                remove_message_from_receiver(msg_id=message_id, messages=messages)
+                remove_message_from_receiver(msg_id=message_id, messages=messages, sender=account)
 
         removed = defer.maybeDeferred(self.message_storage.removeMessage, account, message_id)
         removed.addCallback(lambda result: update_other_endpoints(result))
