@@ -1604,6 +1604,7 @@ class ConnectionHandler(object):
         # WebRTCGatewayApplication._forked_to_contact) is not sent again:
         self._outgoing_sent = deque(maxlen=256)    # message IDs of its account's own messages
         self._incoming_sent = deque(maxlen=256)    # ('message', ID) and ('imdn', ID, state) of those it got
+        self._replicated_sent = deque(maxlen=256)  # message IDs sent from this connection and shown on the other devices
         self.devices_map = {}          # device ID -> account
         self.connections_map = {}      # peer connection -> account
         self.sip_backends = {}         # SIP backend name -> SIPBackend (created on demand)
@@ -2100,6 +2101,8 @@ class ConnectionHandler(object):
             else:
                 if getattr(event, 'type', None) == 'message' and getattr(event, 'action', None) == 'add':
                     connection_handler._outgoing_sent.append(event.content.message_id)
+                elif getattr(event, 'state', None) == 'failed' and getattr(event, 'event', None) == 'disposition-notification':
+                    connection_handler._incoming_sent.append(('imdn', event.message_id, event.state))     # see _send_failed_receipt
                 connection_handler.send(event)
 
     def _send_in_dialog_sip_message(self, session, message_id, content, content_type='text/plain', timestamp=None, add_disposition=True, metadata=None):
@@ -2437,6 +2440,8 @@ class ConnectionHandler(object):
         self.log.messaging.info('sending {content_type} message {message_id} to {uri}'.format(message_id=message_id, content_type=content_type, uri=uri))
         self._outgoing_sent.append(message_id)     # its replicated copy comes back to this connection's contact too
         replicate = not skip_journal and content_type in REPLICATED_CONTENT_TYPES
+        if replicate:
+            self._replicated_sent.append(message_id)
         self._send_sip_message(account_info, uri, message_id, content, content_type, timestamp=timestamp, skip_journal=skip_journal, add_disposition=not skip_disposition, metadata=metadata, replicate=replicate)
 
         event = sylkrtc.AccountSyncEvent(account=account_info.id, type='message', action='add', content=request)
@@ -5062,6 +5067,7 @@ class ConnectionHandler(object):
                                                                 reason=reason,
                                                                 message_timestamp=str(timestamp),
                                                                 timestamp=str(ISOTimestamp.now()))
+            self._incoming_sent.append(('imdn', message_id, 'failed'))
             self.send(event)
             try:
                 account_info = self.accounts_map[account]
@@ -5069,6 +5075,37 @@ class ConnectionHandler(object):
                 pass
             else:
                 self._fork_event_to_online_accounts(account_info, event)
+            if message_id in self._replicated_sent:
+                self._send_failed_receipt(account, str(body.recipients[0].uri), event)
+
+    def _send_failed_receipt(self, account, contact, event):
+        """Tell the other devices of the account that a message it sent, which they show, has failed.
+
+        As a receipt of the account to itself: the proxy forks it to the contacts of the account, on
+        this node (told already), on the others and SIP. And in the journal, for those not connected:
+        a sync returns new rows, not the new state of the message."""
+        contact = _aor_text(contact)
+        receipt_id = str(uuid.uuid4())
+        MessageStorage().add(account=account,
+                             contact=contact,
+                             direction='incoming',
+                             content=json.dumps(event.__data__),
+                             content_type='message/imdn',
+                             timestamp=event.timestamp,
+                             disposition_notification='',
+                             message_id=receipt_id,
+                             state='received')
+        self.log.messaging.info('sending IMDN failed for message {} to the other devices of {}'.format(event.message_id, account))
+        receipt = IMDNDocument.create(message_id=event.message_id, datetime=event.message_timestamp, recipient_uri='sip:%s' % contact, notification=DeliveryNotification('failed'))
+        identity = 'sip:%s' % account
+        payload, content_type = CPIMPayload(receipt if isinstance(receipt, bytes) else receipt.encode(),
+                                            IMDNDocument.content_type,
+                                            charset='utf-8',
+                                            sender=ChatIdentity(SIPURI.parse(identity), None),
+                                            recipients=[ChatIdentity(SIPURI.parse(identity), None)],
+                                            timestamp=event.timestamp,
+                                            additional_headers=[CPIMHeader('Message-ID', CPIMNamespace('urn:ietf:params:imdn', 'imdn'), receipt_id)]).encode()
+        MessageHandler().outgoing_message(identity, payload, content_type, identity)
 
 
 # noinspection PyPep8Naming
