@@ -440,9 +440,20 @@ class MessageHandler(object):
         message_id = self.parsed_message.content
         notification_center = NotificationCenter()
 
-        def update_other_endpoints(result):
+        def own_copy_removed(result):
             if not result:
+                messaging_log.info(f'Message {message_id} deleted by {account} is not in its journal')
+
+        def remove(chat_account):
+            # an outside sender is not authenticated by the proxy, its From may be anyone's
+            if chat_account is None:
+                messaging_log.info(f'Message {message_id} not deleted: {account} has no account')
                 return
+
+            # the copy of the sender may not be stored yet: the others are removed all the same
+            removed = defer.maybeDeferred(self.message_storage.removeMessage, account, message_id)
+            removed.addCallback(own_copy_removed)
+            removed.addErrback(storage_errback(messaging_log, f'Message {message_id} of {account} not removed'))
 
             content = sylkrtc.AccountMessageRemoveEventData(contact=contact, message_id=message_id)
             self.message_storage.add(account=account,
@@ -460,9 +471,9 @@ class MessageHandler(object):
 
             self.remove_from_recipient(account, contact, message_id)
 
-        removed = defer.maybeDeferred(self.message_storage.removeMessage, account, message_id)
-        removed.addCallback(lambda result: update_other_endpoints(result))
-        removed.addErrback(storage_errback(messaging_log, f'Message {message_id} of {account} not removed'))
+        chat_account = defer.maybeDeferred(self.message_storage.wait_for_account, account, what=f'Delete of message {message_id} by {account}')
+        chat_account.addCallback(remove)
+        chat_account.addErrback(storage_errback(messaging_log, f'Message {message_id} of {account} not removed'))
 
     def remove_from_recipient(self, sender, recipient, message_id):
         """The sender deleted a message: delete it from the journal and the devices of its recipient.
