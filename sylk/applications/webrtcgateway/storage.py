@@ -1134,20 +1134,55 @@ class CassandraMessageStorage(object):
         query_key(account)
         return deferred
 
+    # How far from the time noted for a message ID a row of it can be. The sender and the recipient
+    # have a row each, written by nodes that may not see what the other noted yet, or be in other
+    # time zones (26 hours at most).
+    ROW_TIME_MARGIN = datetime.timedelta(hours=36)
+
+    @classmethod
+    def _find_rows_nearby(cls, account, noted):
+        """The time of the rows of these messages ({message ID: time noted for it}) in the journal of
+        the account, for those not at the time noted. Without the ones it does not have."""
+        windows = []
+        for noted_at in sorted(noted.values()):
+            start, end = noted_at - cls.ROW_TIME_MARGIN, noted_at + cls.ROW_TIME_MARGIN
+            if windows and start <= windows[-1][1]:
+                windows[-1][1] = end
+            else:
+                windows.append([start, end])
+        found = {}
+        for start, end in windows:
+            for row in ChatMessage.objects(ChatMessage.account == account, ChatMessage.created_at >= start,
+                                           ChatMessage.created_at <= end).only(['created_at', 'message_id']).limit(None):
+                if row.message_id in noted:
+                    found[row.message_id] = row.created_at
+        return found
+
+    @classmethod
+    def _find_row(cls, account, message_id):
+        """The time of the row of a message in the journal of the account, None when it has none."""
+        try:
+            noted_at = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0].created_at
+        except IndexError:
+            return None
+        if ChatMessage.objects(ChatMessage.account == account, ChatMessage.created_at == noted_at,
+                               ChatMessage.message_id == message_id).count() > 0:
+            return noted_at
+        return cls._find_rows_nearby(account, {message_id: noted_at}).get(message_id)
+
     @run_in_cassandra_thread
     def update(self, account, state, message_id):
         self._retry_queue.run_after('State %s of message %s of %s' % (state, message_id, account), partial(self._update, account, state, message_id))
 
-    @staticmethod
-    def _update(account, state, message_id):
-        try:
-            timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
-        except IndexError:
+    @classmethod
+    def _update(cls, account, state, message_id):
+        created_at = cls._find_row(account, message_id)
+        if created_at is None:
             return
         else:
             try:
                 message = ChatMessage.objects(ChatMessage.account == account,
-                                              ChatMessage.created_at == timestamp.created_at,
+                                              ChatMessage.created_at == created_at,
                                               ChatMessage.message_id == message_id)[0]
             except IndexError:
                 pass
@@ -1241,16 +1276,15 @@ class CassandraMessageStorage(object):
         @run_in_cassandra_thread(deferred=deferred)
         def remove(account, message_id):
             self._retry_queue.flush(always=True)
-            try:
-                timestamp = ChatMessageIdMapping.objects(ChatMessageIdMapping.message_id == message_id)[0]
-            except IndexError:
+            created_at = self._find_row(account, message_id)
+            if created_at is None:
                 reactor.callFromThread(deferred.callback, False)
                 return
             else:
                 try:
                     result = True
                     messages = ChatMessage.objects(ChatMessage.account == account,
-                                                ChatMessage.created_at == timestamp.created_at,
+                                                ChatMessage.created_at == created_at,
                                                 # ChatMessage.message_id == message_id).if_exists().delete()
                                                 ChatMessage.message_id == message_id)
 
@@ -1258,7 +1292,7 @@ class CassandraMessageStorage(object):
                     for message in messages:
                         if message.content_type == 'application/sylk-file-transfer':
                             release_transfer_files(message.account, message.contact, message.message_id,
-                                                   message.contact != message.account and self._peer_has_message(message.contact, timestamp.created_at, message.message_id))
+                                                   message.contact != message.account and self._peer_has_message(message.contact, message.message_id))
 
                         if session_id is None:
                             session_id = location_track_session_id(message.content_type, message.content, getattr(message, 'metadata', None))
@@ -1286,13 +1320,12 @@ class CassandraMessageStorage(object):
         remove(account, message_id)
         return deferred
 
-    @staticmethod
-    def _peer_has_message(contact, created_at, message_id):
+    @classmethod
+    def _peer_has_message(cls, contact, message_id):
         if not contact:
             return False
         try:
-            return ChatMessage.objects(ChatMessage.account == contact, ChatMessage.created_at == created_at,
-                                       ChatMessage.message_id == message_id).count() > 0
+            return cls._find_row(contact, message_id) is not None
         except Exception as e:
             messaging_log.warning('Cannot tell if %s still has message %s, keeping its files: %s' % (contact, message_id, e))
             return True
@@ -1350,13 +1383,23 @@ class CassandraMessageStorage(object):
                     if rows:
                         keys.append((message_id, self._column(rows[0], 'created_at')))
                 present = []
-                for (message_id, created_at), (ok, result) in zip(keys, run(read, [(account, created_at, message_id) for message_id, created_at in keys])):
-                    if not ok:
-                        messaging_log.warning('removeMessages: reading %s for %s failed: %s' % (message_id, account, result))
-                        continue
-                    rows = list(result)
-                    if rows:
-                        present.append((message_id, created_at, self._column(rows[0], 'contact'), self._column(rows[0], 'content_type')))
+
+                def read_rows(keys):
+                    missing = {}
+                    for (message_id, created_at), (ok, result) in zip(keys, run(read, [(account, created_at, message_id) for message_id, created_at in keys])):
+                        if not ok:
+                            messaging_log.warning('removeMessages: reading %s for %s failed: %s' % (message_id, account, result))
+                            continue
+                        rows = list(result)
+                        if rows:
+                            present.append((message_id, created_at, self._column(rows[0], 'contact'), self._column(rows[0], 'content_type')))
+                        else:
+                            missing[message_id] = created_at
+                    return missing
+
+                missing = read_rows(keys)
+                if missing:
+                    read_rows(list(self._find_rows_nearby(account, missing).items()))
                 for (message_id, created_at, contact, content_type), (ok, result) in zip(present, run(delete, [(account, created_at, message_id) for message_id, created_at, _, _ in present])):
                     if not ok:
                         messaging_log.warning('removeMessages: removing %s for %s failed: %s' % (message_id, account, result))
@@ -1364,7 +1407,7 @@ class CassandraMessageStorage(object):
                     removed.append(message_id)
                     if content_type == 'application/sylk-file-transfer':
                         files += release_transfer_files(account, contact, message_id,
-                                                        contact != account and self._peer_has_message(contact, created_at, message_id))
+                                                        contact != account and self._peer_has_message(contact, message_id))
                 if progress is not None:
                     progress(min(start + len(chunk), len(message_ids)), len(removed))
             reactor.callFromThread(deferred.callback, (removed, files))
@@ -1382,16 +1425,14 @@ class CassandraMessageStorage(object):
 
         @run_in_cassandra_thread(deferred=deferred)
         def lookup(account, message_id, content_type):
-            try:
-                mapping = ChatMessageIdMapping.objects(
-                    ChatMessageIdMapping.message_id == message_id)[0]
-            except IndexError:
+            created_at = self._find_row(account, message_id)
+            if created_at is None:
                 reactor.callFromThread(deferred.callback, False)
                 return
             try:
                 msgs = ChatMessage.objects(
                     ChatMessage.account == account,
-                    ChatMessage.created_at == mapping.created_at,
+                    ChatMessage.created_at == created_at,
                     ChatMessage.message_id == message_id)
                 for m in msgs:
                     if content_type is not None and m.content_type != content_type:
