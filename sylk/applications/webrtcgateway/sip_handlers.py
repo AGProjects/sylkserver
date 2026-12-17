@@ -686,7 +686,8 @@ class MessageHandler(object):
                 else:
                     get_unread_messages(messages=messages, originator=message.sender)
 
-    def incoming_message(self, data, content_type=None):
+    def incoming_message(self, data, content_type=None, answer=None):
+        """answer(code, reason), when given, is told whether the message is kept for its recipient."""
         self.sip_headers = data.headers
         self.content_type = content_type if content_type is not None else data.headers.get('Content-Type', Null).content_type
         self.from_header = data.headers.get('From', Null)
@@ -738,12 +739,29 @@ class MessageHandler(object):
             else:
                 self._store_message_for_sender(sender_account)
 
+        def receiver_found(account):
+            if answer is not None:
+                if account is None:
+                    # not a user of ours, or one that never used Sylk. Only a device can have it:
+                    # when one does, the proxy relays its 200 and not this
+                    messaging_log.info(f'Message {self.parsed_message.message_id} from {self.from_header.uri} to {self.to_header.uri} refused with 480: not stored, the recipient has no account')
+                    answer(480, 'Recipient has no message storage')
+                else:
+                    answer(200)
+            self._store_message_for_receiver(account)
+
         account = find_account(f'{self.to_header.uri.user}@{self.to_header.uri.host}')
         if isinstance(account, defer.Deferred):
-            account.addCallback(lambda result: self._store_message_for_receiver(result))
+            def receiver_unknown(failure):
+                failure.trap(StorageError)
+                if answer is not None:
+                    answer(500, 'Message storage unavailable')
+                return failure
+            account.addErrback(receiver_unknown)
+            account.addCallback(receiver_found)
             account.addErrback(storage_errback(messaging_log, f'Message {self.parsed_message.message_id} not stored for the receiver'))
         else:
-            self._store_message_for_receiver(account)
+            receiver_found(account)
 
     @run_in_green_thread
     def _outgoing_message(self, to_uri, from_uri, content, content_type='text/plain', headers=[], route=None, message_type=Message, subscribe=True):

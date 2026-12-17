@@ -13,6 +13,7 @@ from application.python import Null
 from application.system import unlink
 from sipsimple.configuration.settings import SIPSimpleSettings
 from sipsimple.payloads.imdn import IMDNDocument
+from sipsimple.payloads.rcsfthttp import FTHTTPDocument
 from sipsimple.streams.msrp.chat import CPIMPayload, CPIMParserError
 from sipsimple.threading import run_in_thread
 from sipsimple.util import ISOTimestamp
@@ -519,10 +520,36 @@ class WebRTCGatewayApplication(SylkApplication):
             self._answer_public_key_lookup(message_request, data, to_account)
             return
 
-        message_request.answer(200)
-
         message_handler = MessageHandler()
-        message_handler.incoming_message(data)
+        if content_type in self.ANSWERED_CONTENT_TYPES:
+            message_handler.incoming_message(data, answer=self._answer_once(message_request))
+        else:
+            message_request.answer(200)
+            message_handler.incoming_message(data)
+
+    # What a person wrote or sent: its sender is told when it is not kept for the recipient.
+    # The rest (receipts, typing, keys, requests) is always accepted.
+    ANSWERED_CONTENT_TYPES = ('text/plain', 'text/html', FTHTTPDocument.content_type, 'application/sylk-file-transfer', 'application/sylk-location-sharing')
+    ANSWER_TIMEOUT = 3
+
+    def _answer_once(self, message_request):
+        """Answer the request with the first answer given, or with 200 when none comes in time: the
+        message is then waiting for the storage, which keeps it."""
+        answered = []
+
+        def answer(code, reason=None):
+            if answered:
+                return
+            answered.append(code)
+            if timer.active():
+                timer.cancel()
+            if reason is None:
+                message_request.answer(code)
+            else:
+                message_request.answer(code, reason=reason)
+
+        timer = reactor.callLater(self.ANSWER_TIMEOUT, answer, 200)
+        return answer
 
     # What a forked copy passes on: messages the clients show, and IMDNs. Not the
     # requests a SylkServer acts on (sylk-api-*), the own device requests, nor
