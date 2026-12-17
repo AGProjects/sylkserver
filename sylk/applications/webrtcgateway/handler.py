@@ -2566,40 +2566,7 @@ class ConnectionHandler(object):
         self._send_simple_sip_message(contact, account_info.id, json.dumps(content.__data__), 'application/sylk-message-remove',
                                       message_id=getattr(content, 'message_id', None))
 
-        # Delete from receiver
-        def receiver_remove_message(msg_id, messages):
-            for message in reversed(messages):
-                is_dict = isinstance(message, dict)
-
-                message_id = message["message_id"] if is_dict else message.message_id
-                direction = message["direction"] if is_dict else message.direction
-                account = message["account"] if is_dict else message.account
-                contact = message["contact"] if is_dict else message.contact
-                # only one the recipient got from this account
-                if message_id == msg_id and direction == 'incoming' and (contact or '').lower() == account_info.id.lower():
-                    storage = MessageStorage()
-                    removed = defer.maybeDeferred(storage.removeMessage, account=account, message_id=message_id)
-                    removed.addErrback(storage_errback(self.log.messaging, f'Message {message_id} not removed from the journal of {account}'))
-
-                    content = sylkrtc.AccountMessageRemoveEventData(contact=contact, message_id=message_id, direction="incoming")
-                    storage.add(account=account,
-                                contact=contact,
-                                direction='incoming',
-                                content=json.dumps(content.__data__),
-                                content_type='application/sylk-message-remove',
-                                timestamp=str(ISOTimestamp.now()),
-                                disposition_notification='',
-                                message_id=str(uuid.uuid4()))
-
-                    event = sylkrtc.AccountSyncEvent(account=account, type='message', action='remove', content=content)
-                    account_object = type('account_object', (object,), {'id': account})
-                    self._fork_event_to_online_accounts(account_object, event)
-                    self.log.messaging.debug(f"Removed message {message_id} from the journal of its receiver {account}")
-                    break
-        messages = storage[[contact, '']]
-        if isinstance(messages, defer.Deferred):
-            messages.addCallback(lambda result: receiver_remove_message(msg_id=request.message_id, messages=result))
-            messages.addErrback(storage_errback(self.log.messaging, f'Message {request.message_id} not removed from the journal of {contact}'))
+        MessageHandler().remove_from_recipient(account_info.id, contact, message_id)
 
     def _RH_account_remove_conversation(self, request):
         try:

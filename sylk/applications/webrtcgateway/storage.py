@@ -849,7 +849,7 @@ class FileMessageStorage(object):
         remove()
         return deferred
 
-    def find_message(self, account, message_id, content_type=None):
+    def find_message(self, account, message_id, content_type=None, contact=None, direction=None):
         """
         Look up a message by id for an account. Returns a Deferred
         that fires with True when a matching row exists, False
@@ -857,7 +857,7 @@ class FileMessageStorage(object):
         gated on that content_type — useful to confirm e.g. an
         application/sylk-account-delete-request message exists for
         a given client_request_id without scanning the rest of the
-        history.
+        history. So are `contact` and `direction`, when given.
         """
         deferred = defer.Deferred()
 
@@ -881,6 +881,10 @@ class FileMessageStorage(object):
                 if n.get('message_id') != message_id:
                     continue
                 if content_type is not None and n.get('content_type') != content_type:
+                    continue
+                if contact is not None and (n.get('contact') or '').lower() != contact.lower():
+                    continue
+                if direction is not None and n.get('direction') != direction:
                     continue
                 reactor.callFromThread(deferred.callback, True)
                 return
@@ -1368,11 +1372,11 @@ class CassandraMessageStorage(object):
         remove(account, list(message_ids))
         return deferred
 
-    def find_message(self, account, message_id, content_type=None):
+    def find_message(self, account, message_id, content_type=None, contact=None, direction=None):
         """
         Cassandra-side mirror of FileMessageStorage.find_message.
         Returns a Deferred firing True when a row matching account
-        + message_id (+ optional content_type) exists.
+        + message_id (+ optional content_type, contact and direction) exists.
         """
         deferred = defer.Deferred()
 
@@ -1391,6 +1395,10 @@ class CassandraMessageStorage(object):
                     ChatMessage.message_id == message_id)
                 for m in msgs:
                     if content_type is not None and m.content_type != content_type:
+                        continue
+                    if contact is not None and (m.contact or '').lower() != contact.lower():
+                        continue
+                    if direction is not None and m.direction != direction:
                         continue
                     reactor.callFromThread(deferred.callback, True)
                     return

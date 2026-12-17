@@ -440,30 +440,6 @@ class MessageHandler(object):
         message_id = self.parsed_message.content
         notification_center = NotificationCenter()
 
-        def remove_message_from_receiver(msg_id, messages, sender):
-            for message in messages:
-                # only one the recipient got from this sender
-                if message.message_id == msg_id and message.direction == 'incoming' and (message.contact or '').lower() == sender.lower():
-                    account = message.account
-                    message_id = message.message_id
-                    removed = defer.maybeDeferred(self.message_storage.removeMessage, account=account, message_id=message_id)
-                    removed.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {account}'))
-
-                    content = sylkrtc.AccountMessageRemoveEventData(contact=message.contact, message_id=message_id, direction="incoming")
-                    self.message_storage.add(account=account,
-                                             contact=message.contact,
-                                             direction='incoming',
-                                             content=json.dumps(content.__data__),
-                                             content_type='application/sylk-message-remove',
-                                             timestamp=str(ISOTimestamp.now()),
-                                             disposition_notification='',
-                                             message_id=str(uuid.uuid4()))
-
-                    event = sylkrtc.AccountSyncEvent(account=account, type='message', action='remove', content=content)
-                    notification_center.post_notification(name='SIPApplicationGotAccountRemoveMessage', sender=account, data=event)
-                    messaging_log.debug(f"Removed message {message_id} from the journal of its receiver {account}")
-                    break
-
         def update_other_endpoints(result):
             if not result:
                 return
@@ -482,16 +458,38 @@ class MessageHandler(object):
             self.outgoing_message(self.from_header.uri, json.dumps(content.__data__), 'application/sylk-message-remove', str(self.to_header.uri))
             notification_center.post_notification(name='SIPApplicationGotAccountRemoveMessage', sender=account, data=event)
 
-            messages = self.message_storage[[contact, '']]
-            if isinstance(messages, defer.Deferred):
-                messages.addCallback(lambda result: remove_message_from_receiver(msg_id=message_id, messages=result, sender=account))
-                messages.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {contact}'))
-            else:
-                remove_message_from_receiver(msg_id=message_id, messages=messages, sender=account)
+            self.remove_from_recipient(account, contact, message_id)
 
         removed = defer.maybeDeferred(self.message_storage.removeMessage, account, message_id)
         removed.addCallback(lambda result: update_other_endpoints(result))
         removed.addErrback(storage_errback(messaging_log, f'Message {message_id} of {account} not removed'))
+
+    def remove_from_recipient(self, sender, recipient, message_id):
+        """The sender deleted a message: delete it from the journal of its recipient, and tell the
+        clients of the recipient connected here. Only one the recipient got from this sender."""
+        def remove(found):
+            if not found:
+                return
+            removed = defer.maybeDeferred(self.message_storage.removeMessage, account=recipient, message_id=message_id)
+            removed.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {recipient}'))
+
+            content = sylkrtc.AccountMessageRemoveEventData(contact=sender, message_id=message_id, direction="incoming")
+            self.message_storage.add(account=recipient,
+                                     contact=sender,
+                                     direction='incoming',
+                                     content=json.dumps(content.__data__),
+                                     content_type='application/sylk-message-remove',
+                                     timestamp=str(ISOTimestamp.now()),
+                                     disposition_notification='',
+                                     message_id=str(uuid.uuid4()))
+
+            event = sylkrtc.AccountSyncEvent(account=recipient, type='message', action='remove', content=content)
+            NotificationCenter().post_notification(name='SIPApplicationGotAccountRemoveMessage', sender=recipient, data=event)
+            messaging_log.info(f'Message {message_id} deleted by {sender} is removed from its recipient {recipient}')
+
+        found = self.message_storage.find_message(recipient, message_id, contact=sender, direction='incoming')
+        found.addCallback(remove)
+        found.addErrback(storage_errback(messaging_log, f'Message {message_id} not removed from the journal of {recipient}'))
 
     def _store_message_for_sender(self, account):
         ignored_content_types = ("application/im-iscomposing+xml", 'text/pgp-public-key', IMDNDocument.content_type, 'application/sylk-storage-changed')
