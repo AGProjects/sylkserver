@@ -1,3 +1,26 @@
+sylkserver (7.5.0) unstable; urgency=medium
+
+  * core: Added certificate_letsencrypt_dir setting to load certbot files directly
+  * core: Restart when the TLS certificates in use are renewed
+  * webrtcgateway: Fixed an account sending messages with the address of someone else
+  * webrtcgateway: Fixed forged sender in messages received during a call
+  * webrtcgateway: Fixed an account deleting messages sent by someone else
+  * webrtcgateway: Fixed reads and deletes not reaching clients connected to another node
+  * webrtcgateway: Fixed plain SIP messages not reaching clients connected to another node
+  * webrtcgateway: Fixed messages lost when Cassandra does not answer
+  * webrtcgateway: Fixed never connecting to Cassandra when it is down at start
+  * webrtcgateway: Fixed messages accepted when they are not stored for the recipient
+  * webrtcgateway: Fixed failed messages not shown as failed on the other devices of the sender
+  * webrtcgateway: Fixed displayed state of messages overwritten by error
+  * webrtcgateway: Fixed messages older than 3 days not deleted for the recipient
+  * webrtcgateway: Fixed deleted messages not removed from all devices of the recipient
+  * webrtcgateway: Fixed messages deleted from a SIP client not removed from any device
+  * webrtcgateway: Fixed messages not found when the nodes stamped them at different times
+  * webrtcgateway: Fixed sync skipping messages when the nodes have different time zones
+  * webrtcgateway: Fixed call records from own devices shown as received messages
+
+ -- Adrian Georgescu <ag@ag-projects.com>  Fri, 18 Dec 2026 11:57:28 -0300
+
 sylkserver (7.4.2) unstable; urgency=medium
 
   * webrtcgateway: Check room access of unregistered accounts as anonymous
