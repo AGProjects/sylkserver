@@ -71,7 +71,7 @@ def agent():
 
 
 def node_url(node, path):
-    scheme = 'https' if WebServerConfig.certificate else 'http'
+    scheme = 'https' if WebServerConfig.certificate or WebServerConfig.certificate_letsencrypt_dir else 'http'
     host = f'[{node}]' if ':' in node else node
     return f'{scheme}://{host}:{WebServerConfig.local_port}{urllib.parse.quote(path)}'
 

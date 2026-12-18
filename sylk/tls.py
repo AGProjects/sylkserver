@@ -1,4 +1,5 @@
 
+import os
 import re
 
 from datetime import datetime, timezone
@@ -6,16 +7,47 @@ from datetime import datetime, timezone
 from application import log
 from application.process import process
 from gnutls.crypto import X509Certificate, X509PrivateKey
+from gnutls.errors import GNUTLSError
 from OpenSSL import crypto
 
 
-__all__ = 'Certificate', 'PrivateKey', 'log_certificate_file', 'log_certificate_expiry', 'CERTIFICATE_EXPIRY_WARNING_DAYS'
+__all__ = 'Certificate', 'PrivateKey', 'certificate_files', 'load_certificates', 'log_certificate_file', 'log_certificate_expiry', 'CERTIFICATE_EXPIRY_WARNING_DAYS'
 
 
 # Certificates expiring within this many days are logged with a warning at start
 CERTIFICATE_EXPIRY_WARNING_DAYS = 30
 
 _pem_certificate_re = re.compile(rb'-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----', re.DOTALL)
+
+
+def certificate_files(certificate, letsencrypt_dir=None):
+    """
+    Return the (certificate, private key) paths to use: fullchain.pem and privkey.pem
+    from letsencrypt_dir (e.g. /etc/letsencrypt/live/example.com) when it is set,
+    otherwise certificate, a file that holds both the certificate and the private key.
+    """
+    certificate = os.path.expanduser(certificate) if certificate else None
+    if letsencrypt_dir:
+        letsencrypt_dir = os.path.expanduser(letsencrypt_dir)
+        paths = os.path.join(letsencrypt_dir, 'fullchain.pem'), os.path.join(letsencrypt_dir, 'privkey.pem')
+        missing = [path for path in paths if not os.path.isfile(path)]
+        if not missing or certificate is None:
+            return paths
+        log.error('%s not found, using the certificate %s instead' % (' and '.join(missing), certificate))
+    return certificate, certificate
+
+
+def load_certificates(path):
+    """Return the gnutls certificates found in a PEM file, skipping those that cannot be parsed"""
+    with open(path, 'rb') as f:
+        data = f.read()
+    certificates = []
+    for block in _pem_certificate_re.findall(data):
+        try:
+            certificates.append(X509Certificate(block))
+        except (GNUTLSError, ValueError):
+            continue
+    return certificates
 
 
 def file_content(filename):

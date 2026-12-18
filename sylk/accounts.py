@@ -1,11 +1,17 @@
 
+from application import log
 from application.system import host
+from gnutls.crypto import X509PrivateKey
+from gnutls.errors import GNUTLSError
+from gnutls.interfaces.twisted import X509Credentials
 from sipsimple.account import Account, AccountManager
 from sipsimple.configuration import SettingsObject
 from sipsimple.configuration.datatypes import SIPAddress
+from sipsimple.configuration.settings import SIPSimpleSettings
 from sipsimple.core import Engine, Route, SIPURI
 
 from sylk.configuration import SIPConfig
+from sylk.tls import load_certificates
 
 
 __all__ = 'DefaultAccount',
@@ -66,6 +72,29 @@ class DefaultAccount(Account):
     @property
     def uri(self):
         return SIPURI(user='sylkserver', host=SIPConfig.local_ip.normalized)
+
+    @property
+    def tls_credentials(self):
+        # same as in Account, but the private key can be in a file of its own
+        settings = SIPSimpleSettings()
+        certificate = private_key = None
+        if settings.tls.certificate is not None:
+            try:
+                certificate = load_certificates(settings.tls.certificate) or None
+                if certificate is not None:
+                    with open(settings.tls.private_key, 'rb') as f:
+                        private_key = X509PrivateKey(f.read())
+            except (OSError, GNUTLSError) as e:
+                log.error('Cannot load the TLS certificate %s: %s' % (settings.tls.certificate, e))
+                certificate = private_key = None
+        if settings.tls.ca_list is not None and not self.trusted_cas:
+            try:
+                self.trusted_cas = load_certificates(settings.tls.ca_list.normalized)
+            except OSError as e:
+                log.error('Cannot load the TLS CA list %s: %s' % (settings.tls.ca_list, e))
+        credentials = X509Credentials(certificate, private_key, self.trusted_cas)
+        credentials.verify_peer = settings.tls.verify_server
+        return credentials
 
     def _activate(self):
         pass

@@ -14,10 +14,11 @@ from twisted.web.server import Site
 from twisted.web.static import File
 
 from sylk import __version__
+from sylk.certwatch import CertificateWatcher
 from sylk.configuration import WebServerConfig
-from sylk.tls import log_certificate_file
+from sylk.tls import certificate_files, log_certificate_file
 
-__all__ = 'Klein', 'StaticFileResource', 'WebServer', 'server'
+__all__ = 'Klein', 'StaticFileResource', 'WebServer', 'create_tls_context_factory', 'server'
 
 
 # Set the 'Server' header string which Twisted Web will use
@@ -113,6 +114,13 @@ class TrackedUploadSite(Site):
     protocol = TrackedUploadHTTPChannel
 
 
+def create_tls_context_factory(cert_path, key_path, chain_path=None):
+    context_factory = DefaultOpenSSLContextFactory(key_path, cert_path)
+    # DefaultOpenSSLContextFactory only loads the first certificate of the file
+    context_factory.getContext().use_certificate_chain_file(chain_path or cert_path)
+    return context_factory
+
+
 class WebServer(object, metaclass=Singleton):
     def __init__(self):
         self.base = Resource()
@@ -131,29 +139,31 @@ class WebServer(object, metaclass=Singleton):
     def start(self):
         interface = WebServerConfig.local_ip
         port = WebServerConfig.local_port
-        cert_path = WebServerConfig.certificate.normalized if WebServerConfig.certificate else None
+        cert_path, key_path = certificate_files(WebServerConfig.certificate, WebServerConfig.certificate_letsencrypt_dir)
         cert_chain_path = WebServerConfig.certificate_chain.normalized if WebServerConfig.certificate_chain else None
+        if cert_path != key_path:
+            cert_chain_path = None  # fullchain.pem has it already
         if cert_path is not None:
             if not os.path.isfile(cert_path):
                 log.error('Certificate file %s could not be found' % cert_path)
                 return
-            log_certificate_file('HTTPS', cert_path)
-            try:
-                ssl_ctx_factory = DefaultOpenSSLContextFactory(cert_path, cert_path)
-            except Exception:
-                log.exception('Creating TLS context')
+            if not os.path.isfile(key_path):
+                log.error('Private key file %s could not be found' % key_path)
                 return
+            log_certificate_file('HTTPS', cert_path)
             if cert_chain_path is not None:
                 if not os.path.isfile(cert_chain_path):
                     log.error('Certificate chain file %s could not be found' % cert_chain_path)
                     return
                 log_certificate_file('HTTPS chain', cert_chain_path)
-                ssl_ctx = ssl_ctx_factory.getContext()
-                try:
-                    ssl_ctx.use_certificate_chain_file(cert_chain_path)
-                except Exception:
-                    log.exception('Setting TLS certificate chain file')
-                    return
+            try:
+                ssl_ctx_factory = create_tls_context_factory(cert_path, key_path, cert_chain_path)
+            except Exception:
+                log.exception('Creating TLS context')
+                return
+            CertificateWatcher().watch(cert_path, key_path)
+            if cert_chain_path is not None:
+                CertificateWatcher().watch(cert_chain_path, key_path)
             self.listener = reactor.listenSSL(port, self.site, ssl_ctx_factory, backlog=511, interface=interface)
             scheme = 'https'
         else:

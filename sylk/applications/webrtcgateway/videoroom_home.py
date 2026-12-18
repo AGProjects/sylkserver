@@ -176,7 +176,7 @@ class Upstream(object):
         self.sessions = set()       # room sessions (not feeds) relayed through it
         self.is_closed = False
         self._idle_timer = None
-        scheme = 'wss' if WebServerConfig.certificate else 'ws'
+        scheme = 'wss' if WebServerConfig.certificate or WebServerConfig.certificate_letsencrypt_dir else 'ws'
         host = '[{}]'.format(node) if ':' in node else node
         url = '{}://{}:{}/webrtcgateway/ws'.format(scheme, host, WebServerConfig.local_port)
         from .protocol import SYLK_WS_PROTOCOL  # here: protocol imports handler, which imports this module

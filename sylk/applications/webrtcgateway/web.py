@@ -22,7 +22,6 @@ from sipsimple.streams.msrp.filetransfer import FileSelector
 from sipsimple.threading import run_in_thread
 from sipsimple.threading.green import call_in_green_thread
 from twisted.internet import defer, reactor, threads
-from twisted.internet.ssl import DefaultOpenSSLContextFactory
 from twisted.python.failure import Failure
 from twisted.web.server import Site, NOT_DONE_YET
 from zope.interface import implementer
@@ -32,7 +31,8 @@ from werkzeug.utils import safe_join, secure_filename
 from sylk import __version__ as sylk_version
 from sylk.configuration import WebServerConfig
 from sylk.resources import Resources
-from sylk.web import (File, Klein, StaticFileResource,
+from sylk.tls import certificate_files
+from sylk.web import (File, Klein, StaticFileResource, create_tls_context_factory,
                       TrackedUploadHTTPChannel, server)
 
 from . import account_storage
@@ -1480,7 +1480,7 @@ class AdminWebHandler(object, metaclass=Singleton):
             self._start_https(site, https_iface)
 
     def _start_https(self, site, https_iface):
-        cert_path = WebServerConfig.certificate.normalized if WebServerConfig.certificate else None
+        cert_path, key_path = certificate_files(WebServerConfig.certificate, WebServerConfig.certificate_letsencrypt_dir)
         if cert_path is None:
             log.warning('Admin web: https_management_interface is set but no TLS '
                         'certificate is configured (WebServerConfig.certificate); '
@@ -1491,11 +1491,11 @@ class AdminWebHandler(object, metaclass=Singleton):
                       'HTTPS listener not started' % cert_path)
             return
         try:
-            ssl_ctx_factory = DefaultOpenSSLContextFactory(cert_path, cert_path)
             cert_chain_path = (WebServerConfig.certificate_chain.normalized
                                if WebServerConfig.certificate_chain else None)
-            if cert_chain_path is not None and os.path.isfile(cert_chain_path):
-                ssl_ctx_factory.getContext().use_certificate_chain_file(cert_chain_path)
+            if cert_path != key_path or (cert_chain_path is not None and not os.path.isfile(cert_chain_path)):
+                cert_chain_path = None
+            ssl_ctx_factory = create_tls_context_factory(cert_path, key_path, cert_chain_path)
             shost, sport = https_iface
             # noinspection PyUnresolvedReferences
             listener = reactor.listenSSL(sport, site, ssl_ctx_factory, interface=shost)

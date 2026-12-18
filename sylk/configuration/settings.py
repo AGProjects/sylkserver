@@ -14,6 +14,7 @@ from sipsimple.configuration.settings import AudioSettings, EchoCancellerSetting
 from sylk import __version__ as server_version
 from sylk.configuration import ServerConfig, SIPConfig, MSRPConfig, RTPConfig
 from sylk.configuration.datatypes import AudioCodecs, Path, Port, SIPProxyAddress
+from sylk.tls import certificate_files
 
 
 __all__ = 'AccountExtension', 'BonjourAccountExtension', 'SylkServerSettingsExtension'
@@ -121,14 +122,17 @@ ca_file = ServerConfig.ca_file
 if ca_file is not None and not os.path.isfile(ca_file):
     ca_file = None
 
-certificate = ServerConfig.certificate
-if certificate is not None and not os.path.isfile(certificate):
-    certificate = None
+certificate, private_key = certificate_files(ServerConfig.certificate, ServerConfig.certificate_letsencrypt_dir)
+if certificate is not None and not (os.path.isfile(certificate) and os.path.isfile(private_key)):
+    certificate = private_key = None
+if certificate is not None:
+    certificate, private_key = Path(certificate), Path(private_key)
 
 
 class TLSSettingsExtension(TLSSettings):
     ca_list = Setting(type=Path, default=ca_file, nillable=True)
     certificate = Setting(type=Path, default=certificate, nillable=True)
+    private_key = Setting(type=Path, default=private_key, nillable=True)
     verify_server = Setting(type=bool, default=ServerConfig.verify_server)
 
 

@@ -18,6 +18,7 @@ class ServerConfig(ConfigSection):
 
     ca_file = ConfigSetting(type=Path, value=Path(Resources.get('tls/ca.crt')))
     certificate = ConfigSetting(type=Path, value=Path(Resources.get('tls/default.crt')))
+    certificate_letsencrypt_dir = ConfigSetting(type=Path, value=None)
     verify_server = False
     enable_bonjour = False
     default_application = 'conference'
@@ -158,6 +159,7 @@ class WebServerConfig(ConfigSection):
     hostname = ''
     certificate = ConfigSetting(type=Path, value=None)
     certificate_chain = ConfigSetting(type=Path, value=None)
+    certificate_letsencrypt_dir = ConfigSetting(type=Path, value=None)
     log_dir = ConfigSetting(type=Path, value=Path(VarResources.get('log/sylkserver')))
 
 

@@ -20,6 +20,7 @@ class XMPPGatewayConfig(ConfigSection):
     transport = ConfigSetting(type=str, value='tls')
     ca_file = ConfigSetting(type=Path, value=Path('/etc/sylkserver/tls/ca.crt'))
     certificate = ConfigSetting(type=Path, value=Path('/etc/sylkserver/tls/default.crt'))
+    certificate_letsencrypt_dir = ConfigSetting(type=Path, value=None)
     # Optional directory holding per-domain certificates named '<domain>.pem'
     # (key + fullchain), selected by TLS SNI. When unset, only 'certificate' is
     # used for every S2S connection.

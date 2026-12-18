@@ -6,7 +6,7 @@ from threading import Event
 from uuid import uuid4
 
 from application import log
-from application.notification import NotificationCenter
+from application.notification import NotificationCenter, NotificationData
 from application.python import Null
 from application.system import makedirs
 from eventlib import proc
@@ -26,6 +26,7 @@ from twisted.internet import reactor
 
 from sylk.accounts import DefaultAccount
 from sylk.applications import IncomingRequestHandler
+from sylk.certwatch import CertificateWatcher
 from sylk.configuration import MSRPConfig, ServerConfig, SIPConfig, ThorNodeConfig
 from sylk.configuration.settings import (AccountExtension,
                                          BonjourAccountExtension,
@@ -47,6 +48,7 @@ class SylkServer(SIPApplication):
         self.thor_interface = Null
         self.web_server = Null
         self.config_watcher = Null
+        self.certificate_watcher = Null
 
         self.options = Null
 
@@ -90,10 +92,11 @@ class SylkServer(SIPApplication):
         log.info('MSRP port for incoming sessions: %s' % (MSRPConfig.port or 'one per session, given by the system (not reachable behind NAT or port forwarding)'))
         if settings.tls.certificate is None:
             # [Server] certificate is not set, or names a file that does not exist (see configuration/settings.py)
-            log.warning('TLS certificate %s not found, SIP over TLS is disabled' % (ServerConfig.certificate or '(not set)'))
+            log.warning('TLS certificate %s or its private key not found, SIP over TLS is disabled' % (ServerConfig.certificate_letsencrypt_dir or ServerConfig.certificate or '(not set)'))
             contents = None
         else:
             contents = open(settings.tls.certificate, 'rb').read()
+            CertificateWatcher().watch(settings.tls.certificate, settings.tls.private_key)
         if (contents):
             try:
                 certificate = X509Certificate(contents) # validate the certificate
@@ -101,9 +104,9 @@ class SylkServer(SIPApplication):
                 log.error("Invalid TLS certificate %s: %s" % (settings.tls.certificate, str(e)))
             else:
                 try:
-                    X509PrivateKey(contents)  # validate the private key
+                    X509PrivateKey(open(settings.tls.private_key, 'rb').read())  # validate the private key
                 except GNUTLSError as e:
-                    log.error("Invalid TLS private key %s: %s" % (settings.tls.certificate, str(e)))
+                    log.error("Invalid TLS private key %s: %s" % (settings.tls.private_key, str(e)))
                 else:
                     log.info("TLS identity: %s" % certificate.subject)
                     log_certificate_file('SIP TLS', settings.tls.certificate)
@@ -147,6 +150,23 @@ class SylkServer(SIPApplication):
                        incoming_requests={'MESSAGE', 'PUBLISH'})
         notification_center.add_observer(self, sender=self.engine)
         self.engine.start(**options)
+
+    def _initialize_tls(self):
+        # same as in SIPApplication, but the private key can be in a file of its own
+        notification_center = NotificationCenter()
+        settings = SIPSimpleSettings()
+        ca_file = settings.tls.ca_list.normalized if settings.tls.ca_list else None
+        try:
+            self.engine.set_tls_options(port=settings.sip.tls_port,
+                                        verify_server=settings.tls.verify_server,
+                                        ca_file=ca_file,
+                                        cert_file=settings.tls.certificate,
+                                        privkey_file=settings.tls.private_key,
+                                        timeout=settings.tls.timeout)
+        except Exception as e:
+            notification_center.post_notification('SIPApplicationFailedToStartTLS', sender=self, data=NotificationData(error=e))
+        else:
+            notification_center.post_notification('TLSTransportHasChanged', sender=self, data=NotificationData(port=settings.sip.tls_port, verify_server=settings.tls.verify_server, certificate=settings.tls.certificate, ca_file=ca_file))
 
     @run_in_green_thread
     def _initialize_subsystems(self):
@@ -227,6 +247,8 @@ class SylkServer(SIPApplication):
         self.request_handler.start()
         self.config_watcher = ConfigWatcher()
         self.config_watcher.start()
+        self.certificate_watcher = CertificateWatcher()
+        self.certificate_watcher.start(use_systemd=self.options.systemd)
         if ThorNodeConfig.enabled:
             from sylk.interfaces.sipthor import ConferenceNode
             self.thor_interface = ConferenceNode()
@@ -250,6 +272,7 @@ class SylkServer(SIPApplication):
         p.wait()
 
         self.config_watcher.stop()
+        self.certificate_watcher.stop()
 
         # shutdown SylkServer components
         procs = [proc.spawn(self.web_server.stop), proc.spawn(self.request_handler.stop), proc.spawn(self.thor_interface.stop)]

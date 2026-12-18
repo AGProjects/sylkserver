@@ -18,6 +18,7 @@ from sylk.applications.xmppgateway.xmpp.protocols import DiscoProtocol, JinglePr
 from sylk.applications.xmppgateway.xmpp.server import SylkInternalComponent, SylkRouter, SylkServerService
 from sylk.applications.xmppgateway.xmpp.session import XMPPChatSessionManager, XMPPMucSessionManager
 from sylk.applications.xmppgateway.xmpp.subscription import XMPPSubscriptionManager
+from sylk.tls import certificate_files
 
 import os
 from OpenSSL import SSL
@@ -105,7 +106,7 @@ class XMPPManager(object, metaclass=Singleton):
         # noinspection PyUnresolvedReferences
         interface = XMPPGatewayConfig.local_ip
         port = XMPPGatewayConfig.local_port
-        cert_path = XMPPGatewayConfig.certificate.normalized if XMPPGatewayConfig.certificate else None
+        cert_path, key_path = certificate_files(XMPPGatewayConfig.certificate, XMPPGatewayConfig.certificate_letsencrypt_dir)
         cert_chain_path = XMPPGatewayConfig.ca_file.normalized if XMPPGatewayConfig.ca_file else None
         certs_dir = XMPPGatewayConfig.certificates_directory.normalized if XMPPGatewayConfig.certificates_directory else None
         if XMPPGatewayConfig.transport == 'tls':
@@ -113,11 +114,14 @@ class XMPPManager(object, metaclass=Singleton):
                 if not os.path.isfile(cert_path):
                     log.error('XMPP S2S disabled: certificate file %s could not be found' % cert_path)
                     return
+                if not os.path.isfile(key_path):
+                    log.error('XMPP S2S disabled: private key file %s could not be found' % key_path)
+                    return
                 if cert_chain_path is not None and not os.path.isfile(cert_chain_path):
                     log.error('XMPP S2S disabled: CA file %s could not be found' % cert_chain_path)
                     return
                 try:
-                    ssl_ctx_factory = SNIContextFactory(cert_path, certificates_directory=certs_dir, chain_path=cert_chain_path)
+                    ssl_ctx_factory = SNIContextFactory(cert_path, certificates_directory=certs_dir, chain_path=cert_chain_path, default_key_path=key_path)
                 except SSL.Error as e:
                     log.error('XMPP S2S disabled: cannot use TLS certificate %s: %s' % (cert_path, ssl_error_reason(e)))
                     return

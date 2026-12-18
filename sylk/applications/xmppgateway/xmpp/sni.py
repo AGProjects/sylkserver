@@ -8,6 +8,7 @@ from cryptography import x509
 from OpenSSL import SSL, crypto
 
 from sylk.applications.xmppgateway.logger import log
+from sylk.certwatch import CertificateWatcher
 from sylk.tls import log_certificate_expiry
 
 
@@ -68,15 +69,15 @@ class SNIContextFactory(object):
     have read access to the private keys there (they are root-only by default).
     """
 
-    def __init__(self, default_cert_path, certificates_directory=None, chain_path=None):
+    def __init__(self, default_cert_path, certificates_directory=None, chain_path=None, default_key_path=None):
         self._contexts = {}     # exact DNS name -> context
         self._wildcards = {}    # base domain of a '*.<base>' name -> context
         self._fingerprints = {}  # certificate SHA-256 fingerprint -> label it was first loaded under
-        self._default_context = self._load_context(default_cert_path, chain_path=chain_path)
+        self._default_context = self._load_context(default_cert_path, key_path=default_key_path, chain_path=chain_path)
         # The callback only needs to live on the context the listening socket
         # starts with; it may swap the connection to a per-domain context.
         self._default_context.set_tlsext_servername_callback(self._select_context)
-        self._add_certificate('default', default_cert_path, context=self._default_context)
+        self._add_certificate('default', default_cert_path, key_path=default_key_path, context=self._default_context)
         if certificates_directory:
             self._load_directory(certificates_directory)
 
@@ -208,6 +209,7 @@ class SNIContextFactory(object):
                 log.exception('Loading XMPP S2S certificate from %s' % cert_path)
                 return
         self._fingerprints.setdefault(fingerprint, label)
+        CertificateWatcher().watch(cert_path, key_path or cert_path)
         for name in dns_names:
             name = name.lower()
             if name.startswith('*.'):
